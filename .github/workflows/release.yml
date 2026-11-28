@@ -2,10 +2,13 @@ name: Release
 
 # Builds RiftCore on Windows the way build_all.bat does on a PC, runs the tests, and publishes
 # the GitHub release the in-app updater downloads (RiftCore.exe), plus the installer and the
-# portable ZIP, with the same name and notes as scripts/publish_release.ps1. Run it from the
-# Actions tab once the version in riftcore-native/Cargo.toml and build_all.bat, and
-# installer/UPDATE_NOTES.txt, are updated.
+# portable ZIP, with the same name and notes as scripts/publish_release.ps1. It runs when a
+# vX.Y.Z tag is pushed (scripts/release.mjs pushes one too), or from the Actions tab, once the
+# version in riftcore-native/Cargo.toml and build_all.bat, and installer/UPDATE_NOTES.txt, are
+# updated.
 on:
+  push:
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       publish:
@@ -20,9 +23,13 @@ jobs:
   release:
     runs-on: windows-latest
     env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}\cargo-target
+      # A pushed tag always publishes; a manual run publishes when asked to.
+      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Current stable Rust
+        run: rustup update stable --no-self-update; rustup default stable; cargo --version
 
       - name: Read and check the version
         id: version
@@ -32,11 +39,14 @@ jobs:
           if ($toml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') { throw "No version in riftcore-native/Cargo.toml" }
           $version = $Matches[1]
           if ((Get-Content build_all.bat -Raw) -notmatch "APP_VERSION=$([regex]::Escape($version))`"") { throw "build_all.bat APP_VERSION does not match Cargo.toml ($version)" }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml (v$version)" }
           "version=$version" >> $env:GITHUB_OUTPUT
+          # Build outside the checkout (the runner's temp drive), shared by tests and build.
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\cargo-target" >> $env:GITHUB_ENV
           "Releasing v$version"
 
       - name: Stop if this version is already released
-        if: inputs.publish
+        if: env.PUBLISH == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,7 +85,7 @@ jobs:
           "RiftCore started and was still running after 20 s"
 
       - name: Publish the GitHub release
-        if: inputs.publish
+        if: env.PUBLISH == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
