@@ -341,7 +341,7 @@ fn short_role(position: &str) -> Option<&'static str> {
 
 /// Smart-input state: lit while the HUD takes the mouse, dim while clicks go to the game.
 fn input_status_dot(ui: &mut egui::Ui, taking_input: bool) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(8.0, 20.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 20.0), egui::Sense::hover());
     let color = if taking_input {
         ACCENT
     } else {
@@ -829,6 +829,7 @@ pub fn render_overlay_ui(
                                     second.push(("VISION", x.vision.to_string(), TEXT));
                                 }
                                 for stats in [first, second] {
+                                    debug_assert!(stats.len() <= CARD_COLUMNS.len());
                                     ui.add_space(4.0);
                                     row(ui, 28.0, 0.0, |ui| {
                                         for ((label, value, color), width) in
@@ -1361,6 +1362,11 @@ pub fn render_overlay_ui(
                             // Smart input: lit while the HUD takes the mouse. The hotkeys
                             // are in its tooltip rather than always on screen.
                             input_status_dot(ui, !state.passthrough_active);
+                            if state.force_passthrough {
+                                // Every click goes to the game, so the dot's tooltip can't
+                                // show: say how to get the mouse back.
+                                ui.label(styled("Alt + Shift + ~ for input", SIZE_SMALL, TEXT_DIM));
+                            }
                             let mut drawer_button = |ui: &mut egui::Ui, label, which| {
                                 let open = drawer_open(state, which);
                                 if hud_button(ui, label, open).clicked() {
@@ -1615,7 +1621,7 @@ fn render_skill_plan(ui: &mut egui::Ui, plan: &[(u32, &'static str)], level: u32
                 rect.center_bottom() - Vec2::new(0.0, 3.0),
                 egui::Align2::CENTER_BOTTOM,
                 at.to_string(),
-                FontId::proportional(8.5),
+                FontId::proportional(9.0),
                 number,
             );
         }
@@ -1775,7 +1781,7 @@ fn render_gold_drawer(
             ui.add_space(4.0);
             ui.label(styled(
                 "Shop value of items held; unspent gold is not counted.",
-                SIZE_CAPTION,
+                SIZE_SMALL,
                 LABEL,
             ));
         });
@@ -2635,6 +2641,9 @@ mod tests {
                     state.show_timers_panel = drawer == 3;
                     state.show_gold_panel = drawer == 4;
                     state.show_scout_panel = drawer == 5;
+                    // With the gold drawer, input is also forced to the game: the toolbar
+                    // then shows the "Alt + Shift + ~ for input" hint (its widest form).
+                    state.force_passthrough = drawer == 4;
                     state.scouting = scout_cards();
                     let ctx = egui::Context::default();
                     let first = frame(&ctx, &mut state, size, ppp);

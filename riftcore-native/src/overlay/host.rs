@@ -449,6 +449,7 @@ impl OverlayRenderState {
         ((self.settings.hud_minimap_scale * 100.0).round() as i32).hash(&mut h);
         ((self.settings.hud_minimap_zoom * 100.0).round() as i32).hash(&mut h);
         self.passthrough_active.hash(&mut h);
+        self.force_passthrough.hash(&mut h);
         self.show_mayhem_cards.hash(&mut h);
         self.show_build_panel.hash(&mut h);
         self.show_timers_panel.hash(&mut h);
