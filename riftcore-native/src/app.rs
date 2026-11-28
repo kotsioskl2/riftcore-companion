@@ -6055,7 +6055,8 @@ impl RiftCoreApp {
                     ui.add_space(12.0);
                     for (title, detail) in [
                         ("Your look", "Choose Hextech, Ember, or Void and switch between bundled Plus Jakarta Sans, Outfit, and Inter fonts."),
-                        ("HUD layouts", "Use the integrated overlay, compact top bar, tactical card, or minimap pill. Drag modules in edit mode."),
+                        ("New HUD overlays", "Benchmark against your lane opponent, item value difference, loading-screen scouting and the next five skill points."),
+                        ("HUD layouts", "Use the integrated overlay, compact top bar, tactical card, or minimap pill; every overlay shows in each. Drag modules in edit mode."),
                         ("Minimap guide", "Show public objective countdowns, your numbered opening route, and optional static ward suggestions on the minimap."),
                         ("Ally timers", "Manually mark allied ultimate casts and reset their countdowns from the live HUD."),
                         ("In-game builds", "Open your active champion's core build and sync the item set to the League shop."),

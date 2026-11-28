@@ -1,4 +1,40 @@
 --------------------------------------------------
+       RIFTCORE COMPANION - UPDATE v2.3.6
+--------------------------------------------------
+
+* New in-game overlays:
+  - Benchmark: your CS per minute, item gold per minute, kill participation, KDA and level
+    next to your lane opponent's (or the enemy average when there are no lanes), with a
+    CS-difference trend line.
+  - Item value difference: the Gold diff button lists the item gold every player holds,
+    lane by lane, plus team totals. The HUD also shows the team difference (Items +2.6k).
+  - Loading screen scouting: rank, ranked win rate, mastery on their champion and recent
+    form (champion or role main, autofilled, first time on the champion, streaks, team
+    damage) for every player. It opens by itself while the match loads and stays under the
+    Scout button. Needs your Riot API key (Settings > Riot API).
+  - Skill order: the next five skill points from the recommended order, beside your ability
+    ranks. Your ultimate always comes first at levels 6, 11 and 16.
+
+* HUD look and styles:
+  - A calmer, minimal look: dark glass panels with thin borders, small muted labels and
+    colour only where it means something: teal for ahead or ready, red for behind, amber
+    for warnings.
+  - Less clutter: no branding, game-mode label or permanent hotkey hints. The hotkeys are
+    in the tooltip of the small input dot on the toolbar.
+  - TOP BAR, MINIMAP PILL and TACTICAL CARD now show every overlay, not only their one
+    panel. The style only changes the main stats panel.
+
+* Augment cards:
+  - The Mayhem & Arena augment cards only appear in ARAM Mayhem and Arena, never on
+    Summoner's Rift.
+  - Opening the card guide in the RiftCore window no longer opens it in the game.
+
+* Known limitations:
+  - Scouting uses about 75 Riot API requests per match. With a development key, some
+    players can show "rate limit reached" if you looked up profiles just before.
+  - Riot's live game data has no teammate cooldowns, so ally ultimate timers stay manual.
+
+--------------------------------------------------
        RIFTCORE COMPANION - UPDATE v2.3.5
 --------------------------------------------------
 
