@@ -6,12 +6,15 @@
 //! - NO subjective `"rank"` (`S+`/`S`/`A`) labels on Mayhem/Arena cards.
 //! - Active-game live coaching (`LiveBuildAdvice` / `CoachInsight`) is strictly gated behind
 //!   `crate::domain::protocol::LIVE_COACH_ENABLED` (`false`).
+//!
+//! Look: one calm panel style (dark glass, hairline border, rounded corners), small muted
+//! captions over white values, and colour only where it means something (see [`palette`]).
 
 use crate::domain::benchmarks::{self, Benchmark, CsDiffHistory};
 use crate::domain::builds::{self, BuildProfile};
 use crate::domain::champions::{self, Champion, Role};
 use crate::domain::items;
-use crate::domain::live_game::{self, countdown_secs, CsPace, LiveGameState};
+use crate::domain::live_game::{self, countdown_secs, CsPace, LiveGameState, ObjectiveTimer};
 use crate::domain::mayhem::{self, CardMode, CardTier, MayhemCard};
 use crate::domain::protocol::LIVE_COACH_ENABLED;
 use crate::domain::scouting::{ScoutCard, TagTone};
@@ -22,20 +25,79 @@ use crate::overlay::hud_modes::{
 };
 use crate::overlay::minimap::{jungle_route_status, minimap_square, render_minimap_guide_pins};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
-    ScrollArea, Stroke, Vec2,
+    self, style::WidgetVisuals, text::LayoutJob, Align, Color32, CornerRadius, FontId, Frame, Id,
+    Layout, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, TextFormat, Vec2,
+};
+use palette::{
+    tint, ACCENT, BAD, BORDER, CONTROL, CONTROL_HOVER, CONTROL_PRESSED, DIVIDER, INSET, LABEL,
+    PANEL, RAISED, TEXT, TEXT_DIM, WARN,
 };
 use std::collections::HashMap;
 
-const CARD_BG: Color32 = Color32::from_rgb(13, 21, 37);
-const BORDER: Color32 = Color32::from_rgb(42, 62, 92);
-const CYAN: Color32 = Color32::from_rgb(66, 229, 232);
-const GOLD: Color32 = Color32::from_rgb(255, 197, 103);
-const GREEN: Color32 = Color32::from_rgb(92, 224, 149);
-const RED: Color32 = Color32::from_rgb(255, 108, 122);
-const TEXT: Color32 = Color32::from_rgb(239, 247, 255);
-const SECONDARY: Color32 = Color32::from_rgb(154, 173, 200);
-const MUTED: Color32 = Color32::from_rgb(98, 118, 146);
+/// Colours of the in-game HUD, in one place: these panels and the minimap pins.
+///
+/// Calm neutrals carry the chrome and the text. Colour is kept for meaning: the teal accent
+/// for good, ready and active, red for bad, amber for what needs attention.
+pub(crate) mod palette {
+    use eframe::egui::Color32;
+
+    /// Panel glass; its alpha comes from the HUD opacity setting.
+    pub const PANEL: Color32 = Color32::from_rgb(13, 16, 22);
+    /// Hairline panel border.
+    pub const BORDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 24);
+    /// Dividers and baselines inside a panel.
+    pub const DIVIDER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 20);
+    /// Cards and tiles inside a panel.
+    pub const RAISED: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 11);
+    /// Text fields.
+    pub const INSET: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 96);
+    /// Buttons at rest, hovered and pressed.
+    pub const CONTROL: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 16);
+    pub const CONTROL_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 30);
+    pub const CONTROL_PRESSED: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 44);
+
+    /// Values and names.
+    pub const TEXT: Color32 = Color32::from_rgb(234, 238, 243);
+    /// Secondary text: the other side of a comparison, list items, button labels.
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(172, 182, 196);
+    /// Small captions and labels.
+    pub const LABEL: Color32 = Color32::from_rgb(136, 148, 166);
+
+    /// The one accent: good, ready and active.
+    pub const ACCENT: Color32 = Color32::from_rgb(94, 206, 186);
+    /// Behind, bad or down.
+    pub const BAD: Color32 = Color32::from_rgb(236, 112, 116);
+    /// Needs attention: a fair CS pace, no trinket.
+    pub const WARN: Color32 = Color32::from_rgb(226, 186, 112);
+
+    /// `color` at `alpha` (0 to 255).
+    pub fn tint(color: Color32, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+}
+
+/// Type scale, in points: captions are small, muted and upper-case; values are larger.
+const SIZE_CAPTION: f32 = 9.0;
+/// Secondary lines and chips.
+const SIZE_SMALL: f32 = 9.5;
+/// Body text, list rows and buttons.
+const SIZE_BODY: f32 = 10.5;
+/// Values in rows (timers, benchmark).
+const SIZE_ROW_VALUE: f32 = 11.5;
+/// Stat values.
+const SIZE_VALUE: f32 = 12.5;
+/// Drawer titles and the clock in the compact strips.
+const SIZE_TITLE: f32 = 14.0;
+/// The game clock.
+const SIZE_CLOCK: f32 = 17.0;
+
+/// Corner radius of panels, and of the buttons, cards and chips inside them.
+const PANEL_RADIUS: u8 = 10;
+const CONTROL_RADIUS: u8 = 6;
+const CHIP_RADIUS: u8 = 8;
+/// Padding of panels, and of the single-row strips (toolbar, bar, pill).
+const PANEL_MARGIN: Margin = Margin::symmetric(12, 10);
+const STRIP_MARGIN: Margin = Margin::symmetric(10, 6);
 
 /// Compile-time compliance assertion: enemy spell timers remain removed from overlay UI.
 pub const OVERLAY_ENEMY_SPELL_TIMERS_REMOVED: bool = true;
@@ -44,25 +106,252 @@ fn format_clock(seconds: u64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn panel_fill(opacity: f32, boost_alpha: u8) -> Color32 {
-    let base = (opacity.clamp(0.35, 1.0) * boost_alpha as f32).round() as u8;
-    Color32::from_rgba_unmultiplied(7, 12, 22, base)
+/// Panel glass at the HUD opacity setting.
+fn panel_fill(opacity: f32) -> Color32 {
+    let alpha = (opacity.clamp(0.35, 1.0) * 240.0).round() as u8;
+    tint(PANEL, alpha)
 }
 
-fn overlay_button(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
-    } else {
-        Color32::from_rgba_unmultiplied(15, 24, 42, 220)
+/// The one HUD panel look: dark glass, a hairline border and rounded corners.
+fn panel_frame(opacity: f32) -> Frame {
+    Frame::new()
+        .fill(panel_fill(opacity))
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(PANEL_RADIUS))
+        .inner_margin(PANEL_MARGIN)
+}
+
+/// Widget look inside HUD panels: quiet buttons without outlines that brighten on hover, the
+/// accent for selected ones, hairline dividers and muted hint text.
+fn apply_hud_style(style: &mut egui::Style) {
+    let widget = |fill: Color32, text: Color32| WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: Stroke::NONE,
+        corner_radius: CornerRadius::same(CONTROL_RADIUS),
+        fg_stroke: Stroke::new(1.0, text),
+        expansion: 0.0,
     };
-    let stroke = if active { accent } else { BORDER };
-    let text_color = if active { accent } else { TEXT };
+    let visuals = &mut style.visuals;
+    visuals.widgets.noninteractive = WidgetVisuals {
+        bg_stroke: Stroke::new(1.0, DIVIDER),
+        ..widget(RAISED, TEXT_DIM)
+    };
+    visuals.widgets.inactive = widget(CONTROL, TEXT_DIM);
+    visuals.widgets.hovered = widget(CONTROL_HOVER, TEXT);
+    visuals.widgets.active = widget(CONTROL_PRESSED, TEXT);
+    visuals.widgets.open = widget(CONTROL_HOVER, TEXT);
+    visuals.selection.bg_fill = tint(ACCENT, 46);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.extreme_bg_color = INSET;
+    visuals.text_edit_bg_color = Some(INSET);
+    visuals.weak_text_color = Some(LABEL);
+    style.spacing.button_padding = Vec2::new(9.0, 2.0);
+}
+
+/// A small upper-case caption: panel titles and stat labels.
+fn caption(text: &str) -> RichText {
+    RichText::new(text)
+        .size(SIZE_CAPTION)
+        .color(LABEL)
+        .extra_letter_spacing(0.5)
+}
+
+/// `text` at `size` points in `color`.
+fn styled(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text).size(size).color(color)
+}
+
+/// A stat: its caption over its value (never wrapped, even in a narrow grid cell).
+fn stat(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let extend = egui::TextWrapMode::Extend;
+        ui.add(egui::Label::new(caption(label)).wrap_mode(extend));
+        ui.add(egui::Label::new(styled(value, SIZE_VALUE, color)).wrap_mode(extend));
+    });
+}
+
+/// A [`stat`] in a fixed-width column of a [`row`].
+fn stat_cell(ui: &mut egui::Ui, width: f32, label: &str, value: &str, color: Color32) {
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(width);
+            ui.set_min_height(height);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(caption(label)).truncate());
+            ui.add(egui::Label::new(styled(value, SIZE_VALUE, color)).truncate());
+        },
+    );
+}
+
+/// An ability rank such as "Q 5": the key muted, the rank in white, at one size.
+fn ability_rank(slot: &str, rank: u32) -> LayoutJob {
+    let font = FontId::proportional(SIZE_ROW_VALUE);
+    let mut job = LayoutJob::default();
+    job.append(slot, 0.0, TextFormat::simple(font.clone(), LABEL));
+    job.append(&rank.to_string(), 4.0, TextFormat::simple(font, TEXT));
+    job
+}
+
+/// A value and its small muted unit on one baseline ("118 CS"), or the unit first ("LV 10").
+fn value_with_unit(value: &str, color: Color32, unit: &str, unit_first: bool) -> LayoutJob {
+    let value_format = TextFormat::simple(FontId::proportional(SIZE_VALUE), color);
+    let unit_format = TextFormat {
+        extra_letter_spacing: 0.5,
+        ..TextFormat::simple(FontId::proportional(SIZE_CAPTION), LABEL)
+    };
+    let mut job = LayoutJob::default();
+    if unit_first {
+        job.append(unit, 0.0, unit_format);
+        job.append(value, 3.0, value_format);
+    } else {
+        job.append(value, 0.0, value_format);
+        job.append(unit, 3.0, unit_format);
+    }
+    job
+}
+
+/// A HUD button: quiet at rest, brighter on hover, accent-tinted while `active` (an open
+/// drawer, the chosen tab or filter).
+fn hud_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(label).size(SIZE_BODY)).selected(active))
+}
+
+/// The quiet "×" close button in a panel corner (no frame until hovered).
+fn close_button(ui: &mut egui::Ui) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(9.5).strong().color(text_color))
-            .fill(fill)
-            .stroke(Stroke::new(1.0, stroke))
-            .corner_radius(CornerRadius::same(7)),
+        egui::Button::new(RichText::new("×").size(SIZE_TITLE))
+            .frame_when_inactive(false)
+            .min_size(Vec2::splat(20.0)),
     )
+}
+
+/// Drawer title row: a caption, an optional status and the close button on the right.
+/// Returns whether close was clicked.
+fn drawer_header(ui: &mut egui::Ui, title: &str, status: Option<&str>) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(caption(title));
+        if let Some(status) = status {
+            ui.label(styled(status, SIZE_SMALL, TEXT_DIM));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            close_button(ui).clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A tinted pill for a state worth noticing; `color` carries the meaning. It is laid out as
+/// one piece, so `horizontal_wrapped` moves it to the next line whole.
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(SIZE_SMALL), color);
+    let (rect, _) =
+        ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 5.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(CHIP_RADIUS), tint(color, 34));
+        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+}
+
+/// A row `height` points high, its items `gap` apart; [`cell`]s and buttons in it line up.
+///
+/// Tables use these rows of fixed-width cells rather than `egui::Grid`: a grid only learns
+/// its column widths a layout pass late, which would move panels that are placed by their
+/// own size (the first frame must already be final).
+fn row<R>(
+    ui: &mut egui::Ui,
+    height: f32,
+    gap: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = height;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.horizontal(|ui| {
+            // The same height in egui's sizing pass as in the real one.
+            ui.set_min_height(height);
+            add_contents(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A table cell `width` points wide in a [`row`], its text cut short with "…" when it does
+/// not fit.
+fn cell(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) {
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.set_min_height(height);
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+/// Objective timers as aligned rows: the objective, then its countdown (READY in the accent).
+/// `scale` follows the objectives-dock size setting.
+fn objective_rows(ui: &mut egui::Ui, timers: &[ObjectiveTimer], scale: f32) {
+    let label_size = (SIZE_BODY * scale).clamp(9.5, 14.0);
+    let value_size = (SIZE_ROW_VALUE * scale).clamp(10.0, 15.5);
+    let height = (value_size * 1.3).round();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for timer in timers {
+            let ready = timer.ready || timer.remaining_secs == 0;
+            row(ui, height, 10.0, |ui| {
+                // Wide enough for the longest objective name (HERALD, DRAGON).
+                cell(
+                    ui,
+                    label_size * 5.0,
+                    styled(&timer.label, label_size, TEXT_DIM),
+                );
+                ui.label(styled(
+                    timer.formatted_remaining(),
+                    value_size,
+                    if ready { ACCENT } else { TEXT },
+                ));
+            });
+        }
+    });
+}
+
+/// League's short lane name for a Live Client position (`None` without one, as in ARAM).
+fn short_role(position: &str) -> Option<&'static str> {
+    match position {
+        "TOP" => Some("TOP"),
+        "JUNGLE" => Some("JGL"),
+        "MIDDLE" | "MID" => Some("MID"),
+        "BOTTOM" | "BOT" => Some("BOT"),
+        "UTILITY" | "SUPPORT" => Some("SUP"),
+        _ => None,
+    }
+}
+
+/// Smart-input state: lit while the HUD takes the mouse, dim while clicks go to the game.
+fn input_status_dot(ui: &mut egui::Ui, taking_input: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(8.0, 20.0), egui::Sense::hover());
+    let color = if taking_input {
+        ACCENT
+    } else {
+        tint(LABEL, 110)
+    };
+    ui.painter().circle_filled(rect.center(), 3.0, color);
+    response.on_hover_text(
+        "Smart input: the HUD takes the mouse while the pointer is over it.\n\
+         Alt + ~ shows or hides the HUD, Alt + Shift + ~ switches input.",
+    );
 }
 
 /// Saves a panel position after an edit-layout drag (same flow as the other movable panels).
@@ -118,9 +407,9 @@ fn saved_or(
         .map_or(default, |pos| clamp_logical_panel_pos(*pos, area, size))
 }
 
-/// Shows panel `id`; when it had not been laid out yet (egui's invisible sizing pass) or its
-/// size changed, asks egui to lay the frame out once more, so the frame that reaches the
-/// screen shows every panel at its final size and place.
+/// Shows panel `id` in the HUD style; when it had not been laid out yet (egui's invisible
+/// sizing pass) or its size changed, asks egui to lay the frame out once more, so the frame
+/// that reaches the screen shows every panel at its final size and place.
 fn show_settled<R>(
     ctx: &egui::Context,
     id: Id,
@@ -128,7 +417,10 @@ fn show_settled<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let before = ctx.memory(|mem| mem.area_rect(id));
-    let shown = area.show(ctx, add_contents);
+    let shown = area.show(ctx, |ui| {
+        apply_hud_style(ui.style_mut());
+        add_contents(ui)
+    });
     let settled =
         before.is_some_and(|rect| (rect.size() - shown.response.rect.size()).length() < 0.5);
     if !settled {
@@ -146,13 +438,6 @@ fn timer_left(timers: &HashMap<String, f64>, key: &str, now: f64) -> u64 {
 /// order (use with a stable sort).
 fn soonest_first(remaining: u64) -> (bool, u64) {
     (remaining == 0, remaining)
-}
-
-fn overlay_metric(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(8.5).strong().color(MUTED));
-        ui.label(RichText::new(value).size(12.5).strong().color(color));
-    });
 }
 
 /// Resolves whether the active player is missing a slot-6 vision trinket in their live items.
@@ -219,9 +504,9 @@ fn hud_extras(
     let p = &live.active_player;
     x.level = p.level.max(1);
     x.pace = match live_game::cs_pace(cspm, live.game_time_secs) {
-        CsPace::Good => GREEN,
-        CsPace::Fair => GOLD,
-        CsPace::Low => RED,
+        CsPace::Good => ACCENT,
+        CsPace::Fair => WARN,
+        CsPace::Low => BAD,
         CsPace::Neutral => TEXT,
     };
     x.vision = p.scores.ward_score.max(0.0).round() as u32;
@@ -253,37 +538,31 @@ fn hud_extras(
     x
 }
 
-fn chip(ui: &mut egui::Ui, text: &str, color: Color32, filled: bool) {
-    let alpha = if filled { 70 } else { 24 };
-    Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(
-            color.r(),
-            color.g(),
-            color.b(),
-            alpha,
-        ))
-        .stroke(Stroke::new(1.0, color))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(9.5).strong().color(color))
-        });
+/// Kill participation without its "KP " prefix ("75%", or "—" when unknown).
+fn kp_value(x: &HudExtras) -> &str {
+    x.kp.trim_start_matches("KP ")
 }
 
-/// "LEVEL UP: Q" / "NEXT <item>" chips (gated by skill-order / item-goal toggles).
+/// Whether [`next_chips`] has anything to show.
+fn has_next_steps(x: &HudExtras, skill: bool, item: bool) -> bool {
+    (skill && x.next_skill.is_some()) || (item && x.next_item.is_some())
+}
+
+/// What to do next: a skill point to spend now and the next build item with its cost
+/// (gated by the skill-order and item-goal toggles).
 fn next_chips(ui: &mut egui::Ui, x: &HudExtras, skill: bool, item: bool) {
     if let Some(s) = x.next_skill.filter(|_| skill) {
-        chip(ui, &format!("LEVEL UP: {s}"), GOLD, true);
+        chip(ui, &format!("Level up {s}"), ACCENT);
     }
     if let Some((name, cost, buy)) = x.next_item.as_ref().filter(|_| item) {
-        let mut text = format!("NEXT {name}");
+        ui.label(caption("NEXT ITEM"));
+        ui.label(styled(name.as_str(), SIZE_SMALL, TEXT));
         if let Some(c) = cost {
-            text.push_str(&format!(" · {c}g"));
+            ui.label(styled(format!("{c}g"), SIZE_SMALL, TEXT_DIM));
         }
         if *buy {
-            text.push_str(" · CAN BUY");
+            chip(ui, "Can buy", ACCENT);
         }
-        chip(ui, &text, if *buy { GREEN } else { SECONDARY }, *buy);
     }
 }
 
@@ -360,14 +639,7 @@ pub fn render_overlay_ui(
                 set.hud_skill_order || set.hud_item_goal,
             );
             let (skill_on, item_on) = (set.hud_skill_order, set.hud_item_goal);
-            let game_mode = live_ref
-                .map(|g| g.game_mode.as_str())
-                .filter(|m| !m.is_empty())
-                .unwrap_or(if state.preview_mode {
-                    "PREVIEW"
-                } else {
-                    "LIVE"
-                });
+            let opacity = set.opacity;
 
             // Every HUD style covers the whole game: the style only picks the main stats panel
             // (scoreboard and player panel, top bar, minimap pill or tactical card). The other
@@ -388,7 +660,7 @@ pub fn render_overlay_ui(
             match mode {
                 HudPresentationMode::Bar => {
                     let id = Id::unique("riftcore-hud-bar");
-                    let size = measured_size(&ctx, id, Vec2::new(620.0, 44.0));
+                    let size = measured_size(&ctx, id, Vec2::new(560.0, 40.0));
                     let moved = state.settings.hud_positions.contains_key("bar");
                     let pos = saved_or(
                         &state.settings.hud_positions,
@@ -402,63 +674,35 @@ pub fn render_overlay_ui(
                         id,
                         overlay_area(id).current_pos(pos).movable(edit),
                         |ui| {
-                            Frame::new()
-                                .fill(panel_fill(state.settings.opacity, 238))
-                                .stroke(Stroke::new(1.0, CYAN))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::symmetric(12, 7))
+                            panel_frame(opacity)
+                                .inner_margin(STRIP_MARGIN)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("RIFTCORE")
-                                                .size(10.0)
-                                                .strong()
-                                                .color(CYAN),
-                                        );
+                                        ui.label(styled(format_clock(clock), SIZE_TITLE, TEXT));
                                         ui.separator();
-                                        ui.label(
-                                            RichText::new(format_clock(clock))
-                                                .size(16.0)
-                                                .monospace()
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        chip(ui, &format!("LV {}", x.level), CYAN, false);
-                                        ui.label(
-                                            RichText::new(&kda).size(12.0).strong().color(TEXT),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{creep_score} CS"))
-                                                .size(10.5)
-                                                .color(GOLD),
-                                        );
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        let level = x.level.to_string();
+                                        ui.label(value_with_unit(&level, TEXT, "LV", true));
+                                        ui.label(styled(&kda, SIZE_VALUE, TEXT));
+                                        let cs = creep_score.to_string();
+                                        ui.label(value_with_unit(&cs, TEXT, "CS", false));
                                         if state.settings.hud_cs_benchmark {
-                                            ui.label(
-                                                RichText::new(format!("{cs_per_minute:.1}/m"))
-                                                    .size(10.0)
-                                                    .color(x.pace),
-                                            );
+                                            let pace = format!("{cs_per_minute:.1}");
+                                            ui.label(value_with_unit(&pace, x.pace, "/M", false));
                                         }
                                         if state.settings.hud_gold_lead {
-                                            ui.label(
-                                                RichText::new(format!("{current_gold} G"))
-                                                    .size(10.0)
-                                                    .color(GREEN),
-                                            );
+                                            let gold = current_gold.to_string();
+                                            ui.label(value_with_unit(&gold, TEXT, "G", false));
                                         }
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         next_chips(ui, &x, skill_on, false);
                                         if cards_ok
-                                            && overlay_button(
-                                                ui,
-                                                "CARDS",
-                                                state.show_mayhem_cards,
-                                                GOLD,
-                                            )
-                                            .clicked()
+                                            && hud_button(ui, "Cards", state.show_mayhem_cards)
+                                                .clicked()
                                         {
                                             state.show_mayhem_cards = !state.show_mayhem_cards;
                                         }
-                                        if overlay_button(ui, "×", false, RED).clicked() {
+                                        if close_button(ui).clicked() {
                                             state.pending_actions.request_close_overlay = true;
                                         }
                                     });
@@ -478,7 +722,7 @@ pub fn render_overlay_ui(
                 }
                 HudPresentationMode::Pill => {
                     let id = Id::unique("riftcore-hud-pill");
-                    let size = measured_size(&ctx, id, Vec2::new(440.0, 44.0));
+                    let size = measured_size(&ctx, id, Vec2::new(400.0, 40.0));
                     let moved = state.settings.hud_positions.contains_key("pill");
                     let pos = saved_or(
                         &state.settings.hud_positions,
@@ -492,49 +736,33 @@ pub fn render_overlay_ui(
                         id,
                         overlay_area(id).current_pos(pos).movable(edit),
                         |ui| {
-                            Frame::new()
-                                .fill(panel_fill(state.settings.opacity, 238))
-                                .stroke(Stroke::new(1.0, GOLD))
-                                .corner_radius(CornerRadius::same(20))
-                                .inner_margin(Margin::symmetric(13, 7))
+                            panel_frame(opacity)
+                                .inner_margin(STRIP_MARGIN)
+                                .corner_radius(CornerRadius::same(PILL_RADIUS))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format_clock(clock))
-                                                .size(14.0)
-                                                .monospace()
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        chip(ui, &format!("LV {}", x.level), CYAN, false);
-                                        ui.label(
-                                            RichText::new(&kda).size(11.0).strong().color(TEXT),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{creep_score} CS"))
-                                                .size(10.0)
-                                                .color(GOLD),
-                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(styled(format_clock(clock), SIZE_TITLE, TEXT));
+                                        ui.separator();
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let level = x.level.to_string();
+                                        ui.label(value_with_unit(&level, TEXT, "LV", true));
+                                        ui.label(styled(&kda, SIZE_VALUE, TEXT));
+                                        let cs = creep_score.to_string();
+                                        ui.label(value_with_unit(&cs, TEXT, "CS", false));
                                         if state.settings.hud_cs_benchmark {
-                                            ui.label(
-                                                RichText::new(format!("{cs_per_minute:.1}/m"))
-                                                    .size(9.5)
-                                                    .color(x.pace),
-                                            );
+                                            let pace = format!("{cs_per_minute:.1}");
+                                            ui.label(value_with_unit(&pace, x.pace, "/M", false));
                                         }
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         next_chips(ui, &x, skill_on, false);
                                         if cards_ok
-                                            && overlay_button(
-                                                ui,
-                                                "CARDS",
-                                                state.show_mayhem_cards,
-                                                GOLD,
-                                            )
-                                            .clicked()
+                                            && hud_button(ui, "Cards", state.show_mayhem_cards)
+                                                .clicked()
                                         {
                                             state.show_mayhem_cards = !state.show_mayhem_cards;
                                         }
-                                        if overlay_button(ui, "×", false, RED).clicked() {
+                                        if close_button(ui).clicked() {
                                             state.pending_actions.request_close_overlay = true;
                                         }
                                     });
@@ -568,120 +796,77 @@ pub fn render_overlay_ui(
                         id,
                         overlay_area(id).current_pos(pos).movable(edit),
                         |ui| {
-                            Frame::new()
-                                .fill(panel_fill(state.settings.opacity, 240))
-                                .stroke(Stroke::new(1.0, CYAN))
-                                .corner_radius(CornerRadius::same(16))
-                                .inner_margin(Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(CARD_PANEL_WIDTH);
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new("LIVE TACTICAL CARD")
-                                                    .size(9.5)
-                                                    .strong()
-                                                    .color(CYAN),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}  ·  {game_mode}",
-                                                    format_clock(clock)
-                                                ))
-                                                .size(15.0)
-                                                .strong()
-                                                .color(TEXT),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if overlay_button(ui, "×", false, RED).clicked() {
-                                                    state.pending_actions.request_close_overlay =
-                                                        true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        overlay_metric(ui, "K / D / A", &kda, TEXT);
-                                        overlay_metric(ui, "CS", &creep_score.to_string(), GOLD);
-                                        overlay_metric(
-                                            ui,
-                                            "CS / MIN",
-                                            &format!("{cs_per_minute:.1}"),
-                                            x.pace,
-                                        );
-                                        if let Some(cs10) = x.cs10 {
-                                            overlay_metric(
-                                                ui,
-                                                "CS@10",
-                                                &cs10.to_string(),
-                                                SECONDARY,
-                                            );
+                            panel_frame(opacity).show(ui, |ui| {
+                                ui.set_width(CARD_PANEL_WIDTH);
+                                ui.horizontal(|ui| {
+                                    ui.label(styled(format_clock(clock), SIZE_CLOCK, TEXT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if close_button(ui).clicked() {
+                                            state.pending_actions.request_close_overlay = true;
                                         }
                                     });
-                                    ui.horizontal(|ui| {
-                                        overlay_metric(ui, "LEVEL", &x.level.to_string(), CYAN);
-                                        if state.settings.hud_gold_lead {
-                                            let kp = x.kp.trim_start_matches("KP ");
-                                            overlay_metric(ui, "KILL PART.", kp, TEXT);
-                                            let team = x.score.map_or("—".into(), |(a, e)| {
-                                                format!("{a} – {e}")
-                                            });
-                                            overlay_metric(ui, "TEAM", &team, TEXT);
-                                        }
-                                        if state.settings.hud_trinket_reminder {
-                                            overlay_metric(
-                                                ui,
-                                                "VISION",
-                                                &x.vision.to_string(),
-                                                SECONDARY,
-                                            );
+                                });
+                                // Two rows of stats in the card's fixed columns.
+                                let mut first = vec![
+                                    ("K / D / A", kda.clone(), TEXT),
+                                    ("CS", creep_score.to_string(), TEXT),
+                                    ("CS / MIN", format!("{cs_per_minute:.1}"), x.pace),
+                                ];
+                                if let Some(cs10) = x.cs10 {
+                                    first.push(("CS @ 10", cs10.to_string(), TEXT));
+                                }
+                                let mut second = vec![("LEVEL", x.level.to_string(), TEXT)];
+                                if state.settings.hud_gold_lead {
+                                    let team =
+                                        x.score.map_or("—".into(), |(a, e)| format!("{a} – {e}"));
+                                    second.extend([
+                                        ("KP", kp_value(&x).to_string(), TEXT),
+                                        ("TEAM", team, TEXT),
+                                        ("GOLD", current_gold.to_string(), TEXT),
+                                    ]);
+                                }
+                                if state.settings.hud_trinket_reminder {
+                                    second.push(("VISION", x.vision.to_string(), TEXT));
+                                }
+                                for stats in [first, second] {
+                                    ui.add_space(4.0);
+                                    row(ui, 28.0, 0.0, |ui| {
+                                        for ((label, value, color), width) in
+                                            stats.iter().zip(CARD_COLUMNS)
+                                        {
+                                            stat_cell(ui, width, label, value, *color);
                                         }
                                     });
+                                }
+                                if has_next_steps(&x, skill_on, item_on) {
+                                    ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
                                         next_chips(ui, &x, skill_on, item_on)
                                     });
-                                    if skill_on && !x.skill_plan.is_empty() {
-                                        render_skill_plan(ui, &x.skill_plan, x.level);
-                                    }
-                                    if state.settings.hud_gold_lead {
-                                        ui.label(
-                                            RichText::new(format!("CURRENT GOLD   {current_gold}"))
-                                                .size(11.0)
-                                                .color(GREEN),
-                                        );
-                                    }
-                                    if state.settings.hud_objective_timers {
-                                        if let Some(live) = live_ref {
-                                            for timer in live.objective_timers_at(now_secs) {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:<9}  {}",
-                                                        timer.label,
-                                                        timer.formatted_remaining()
-                                                    ))
-                                                    .size(10.5)
-                                                    .monospace()
-                                                    .color(TEXT),
-                                                );
-                                            }
+                                }
+                                if skill_on && !x.skill_plan.is_empty() {
+                                    ui.add_space(2.0);
+                                    render_skill_plan(ui, &x.skill_plan, x.level);
+                                }
+                                if state.settings.hud_objective_timers {
+                                    if let Some(live) = live_ref {
+                                        let timers = live.objective_timers_at(now_secs);
+                                        if !timers.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                            objective_rows(ui, &timers, 1.0);
                                         }
                                     }
-                                    if cards_ok
-                                        && overlay_button(
-                                            ui,
-                                            "MAYHEM & ARENA CARDS",
-                                            state.show_mayhem_cards,
-                                            GOLD,
-                                        )
+                                }
+                                if cards_ok {
+                                    ui.add_space(4.0);
+                                    if hud_button(ui, "Augment cards", state.show_mayhem_cards)
                                         .clicked()
                                     {
                                         state.show_mayhem_cards = !state.show_mayhem_cards;
                                     }
-                                })
+                                }
+                            })
                         },
                     );
                     remember_drag(
@@ -697,7 +882,7 @@ pub fn render_overlay_ui(
                 }
                 HudPresentationMode::Integrated => {
                     let top_id = Id::unique("riftcore-hud-top");
-                    let top_size = measured_size(&ctx, top_id, Vec2::new(600.0, 70.0));
+                    let top_size = measured_size(&ctx, top_id, Vec2::new(560.0, 70.0));
                     let top_moved = state.settings.hud_positions.contains_key("scoreboard");
                     let top_pos = saved_or(
                         &state.settings.hud_positions,
@@ -706,112 +891,56 @@ pub fn render_overlay_ui(
                         top_size,
                         Pos2::new(area.center().x - top_size.x / 2.0, area.top() + 20.0),
                     );
+                    let item_board = state
+                        .settings
+                        .hud_item_value_diff
+                        .then(|| live_ref.and_then(benchmarks::item_value_board))
+                        .flatten();
                     let top_resp = show_settled(
                         &ctx,
                         top_id,
                         overlay_area(top_id).current_pos(top_pos).movable(edit),
                         |ui| {
-                            Frame::new()
-                                .fill(panel_fill(state.settings.opacity, 228))
-                                .stroke(Stroke::new(1.0, CYAN))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("◆ RIFTCORE")
-                                                .size(11.0)
-                                                .strong()
-                                                .color(CYAN),
-                                        );
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format_clock(clock))
-                                                .monospace()
-                                                .size(18.0)
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        ui.separator();
-                                        chip(ui, &format!("LV {}", x.level), CYAN, false);
-                                        ui.label(
-                                            RichText::new(&kda).size(13.0).strong().color(TEXT),
-                                        );
-                                        if state.settings.hud_gold_lead {
-                                            ui.label(
-                                                RichText::new(&x.kp).size(10.5).color(SECONDARY),
-                                            );
-                                            if let Some((a, e)) = x.score {
-                                                ui.label(
-                                                    RichText::new(format!("{a} – {e}"))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(TEXT),
-                                                );
-                                            }
+                            panel_frame(opacity).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(styled(format_clock(clock), SIZE_CLOCK, TEXT));
+                                    ui.add_space(2.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                    ui.spacing_mut().item_spacing.x = 14.0;
+                                    stat(ui, "LEVEL", &x.level.to_string(), TEXT);
+                                    stat(ui, "K / D / A", &kda, TEXT);
+                                    if state.settings.hud_gold_lead {
+                                        stat(ui, "KP", kp_value(&x), TEXT);
+                                        if let Some((a, e)) = x.score {
+                                            stat(ui, "TEAM", &format!("{a} – {e}"), TEXT);
                                         }
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new(format!("{creep_score} CS"))
-                                                .size(11.5)
-                                                .color(GOLD),
-                                        );
-                                        if state.settings.hud_cs_benchmark {
-                                            ui.separator();
-                                            ui.label(
-                                                RichText::new(format!("{cs_per_minute:.1}/m"))
-                                                    .size(11.0)
-                                                    .color(x.pace),
-                                            );
-                                            if let Some(cs10) = x.cs10 {
-                                                let t = format!("@10 {cs10}");
-                                                ui.label(
-                                                    RichText::new(t).size(10.0).color(SECONDARY),
-                                                );
-                                            }
+                                    }
+                                    stat(ui, "CS", &creep_score.to_string(), TEXT);
+                                    if state.settings.hud_cs_benchmark {
+                                        let pace = format!("{cs_per_minute:.1}");
+                                        stat(ui, "CS / MIN", &pace, x.pace);
+                                        if let Some(cs10) = x.cs10 {
+                                            stat(ui, "CS @ 10", &cs10.to_string(), TEXT);
                                         }
-                                        if state.settings.hud_gold_lead {
-                                            ui.separator();
-                                            ui.label(
-                                                RichText::new(format!("{current_gold} G"))
-                                                    .size(11.0)
-                                                    .color(GREEN),
-                                            );
-                                        }
-                                        if state.settings.hud_trinket_reminder {
-                                            let t = format!("VIS {}", x.vision);
-                                            ui.label(RichText::new(t).size(10.0).color(SECONDARY));
-                                        }
-                                        if let Some(board) = state
-                                            .settings
-                                            .hud_item_value_diff
-                                            .then(|| {
-                                                live_ref.and_then(benchmarks::item_value_board)
-                                            })
-                                            .flatten()
-                                        {
-                                            ui.separator();
-                                            let diff = board.team_diff();
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "ITEMS {}",
-                                                    benchmarks::format_gold_diff(diff)
-                                                ))
-                                                .size(10.5)
-                                                .strong()
-                                                .color(diff_color(diff)),
-                                            );
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(game_mode)
-                                                .size(9.0)
-                                                .strong()
-                                                .color(MUTED),
-                                        );
-                                        next_chips(ui, &x, skill_on, item_on);
-                                    });
+                                    }
+                                    if state.settings.hud_gold_lead {
+                                        stat(ui, "GOLD", &current_gold.to_string(), TEXT);
+                                    }
+                                    if state.settings.hud_trinket_reminder {
+                                        stat(ui, "VISION", &x.vision.to_string(), TEXT);
+                                    }
+                                    if let Some(board) = &item_board {
+                                        let diff = board.team_diff();
+                                        let text = benchmarks::format_gold_diff(diff);
+                                        stat(ui, "ITEMS", &text, diff_color(diff));
+                                    }
                                 });
+                                if has_next_steps(&x, skill_on, item_on) {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| next_chips(ui, &x, skill_on, item_on));
+                                }
+                            });
                         },
                     );
                     remember_drag(
@@ -905,67 +1034,50 @@ pub fn render_overlay_ui(
                             overlay_area(ally_id)
                                 .fixed_pos(Pos2::new(area.left() + 18.0, area.top() + 116.0)),
                             |ui| {
-                                Frame::new()
-                                    .fill(panel_fill(state.settings.opacity, 232))
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::same(9))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(185.0);
-                                        ui.label(
-                                            RichText::new("ALLY R REFERENCE")
-                                                .size(9.5)
-                                                .strong()
-                                                .color(CYAN),
-                                        );
-                                        ui.label(
-                                            RichText::new("Manual 100s reference")
-                                                .size(8.5)
-                                                .color(MUTED),
-                                        );
-                                        for (ally, remaining) in allies {
-                                            let btn_label = if remaining > 0 {
-                                                format!("{} · RESET", format_clock(remaining))
+                                panel_frame(opacity).show(ui, |ui| {
+                                    ui.label(caption("ALLY ULTS"));
+                                    let show_roles = allies
+                                        .iter()
+                                        .any(|(ally, _)| short_role(&ally.role).is_some());
+                                    for (ally, remaining) in allies {
+                                        row(ui, 22.0, 6.0, |ui| {
+                                            if show_roles {
+                                                let role = short_role(&ally.role).unwrap_or("");
+                                                cell(ui, 24.0, caption(role));
+                                            }
+                                            cell(
+                                                ui,
+                                                ALLY_NAME_WIDTH,
+                                                styled(&ally.champion_name, SIZE_BODY, TEXT),
+                                            );
+                                            // A running ult reference reads as "down" (red).
+                                            let label = if remaining > 0 {
+                                                RichText::new(format!(
+                                                    "{} · Reset",
+                                                    format_clock(remaining)
+                                                ))
+                                                .color(BAD)
                                             } else {
-                                                "MARK R USED".to_string()
+                                                RichText::new("Mark R used")
                                             };
-                                            let color = if remaining > 0 { RED } else { GREEN };
-                                            ui.horizontal(|ui| {
-                                                ui.add_sized(
-                                                    [70.0, 22.0],
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "{} · {}",
-                                                            ally.role, ally.champion_name
-                                                        ))
-                                                        .size(9.0)
-                                                        .color(TEXT),
-                                                    ),
-                                                );
-                                                if ui
-                                                    .add_sized(
-                                                        [102.0, 22.0],
-                                                        egui::Button::new(
-                                                            RichText::new(btn_label)
-                                                                .size(8.5)
-                                                                .strong()
-                                                                .color(color),
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if remaining > 0 {
-                                                        state.manual_timers.remove(&ally.timer_key);
-                                                    } else {
-                                                        state.manual_timers.insert(
-                                                            ally.timer_key,
-                                                            now_secs + 100.0,
-                                                        );
-                                                    }
+                                            if ui
+                                                .add_sized(
+                                                    [96.0, 22.0],
+                                                    egui::Button::new(label.size(SIZE_SMALL)),
+                                                )
+                                                .clicked()
+                                            {
+                                                if remaining > 0 {
+                                                    state.manual_timers.remove(&ally.timer_key);
+                                                } else {
+                                                    state
+                                                        .manual_timers
+                                                        .insert(ally.timer_key, now_secs + 100.0);
                                                 }
-                                            });
-                                        }
-                                    });
+                                            }
+                                        });
+                                    }
+                                });
                             },
                         );
                         ally_bottom = Some(ally_resp.response.rect.bottom());
@@ -995,107 +1107,74 @@ pub fn render_overlay_ui(
                         .current_pos(player_pos)
                         .movable(edit),
                     |ui| {
-                        Frame::new()
-                            .fill(panel_fill(state.settings.opacity, 212))
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_min_width(180.0);
-                                if state.settings.hud_skill_order {
-                                    ui.label(
-                                        RichText::new("ABILITY RANKS")
-                                            .size(10.0)
-                                            .strong()
-                                            .color(CYAN),
-                                    );
-                                    let (q, w, e, r) = live_ref
-                                        .map(|g| {
-                                            let a = &g.active_player.abilities;
-                                            (
-                                                a.q.ability_level,
-                                                a.w.ability_level,
-                                                a.e.ability_level,
-                                                a.r.ability_level,
-                                            )
-                                        })
-                                        .unwrap_or((0, 0, 0, 0));
-                                    ui.horizontal(|ui| {
-                                        for (slot, rank) in [("Q", q), ("W", w), ("E", e), ("R", r)]
-                                        {
-                                            ui.label(
-                                                RichText::new(format!("{slot} {rank}"))
-                                                    .size(10.5)
-                                                    .monospace()
-                                                    .color(TEXT),
-                                            );
-                                        }
-                                    });
-                                    if !x.skill_plan.is_empty() {
-                                        render_skill_plan(ui, &x.skill_plan, x.level);
+                        panel_frame(opacity).show(ui, |ui| {
+                            ui.set_min_width(176.0);
+                            if state.settings.hud_skill_order {
+                                ui.label(caption("ABILITIES"));
+                                let (q, w, e, r) = live_ref
+                                    .map(|g| {
+                                        let a = &g.active_player.abilities;
+                                        (
+                                            a.q.ability_level,
+                                            a.w.ability_level,
+                                            a.e.ability_level,
+                                            a.r.ability_level,
+                                        )
+                                    })
+                                    .unwrap_or((0, 0, 0, 0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 14.0;
+                                    for (slot, rank) in [("Q", q), ("W", w), ("E", e), ("R", r)] {
+                                        ui.label(ability_rank(slot, rank));
                                     }
+                                });
+                                if !x.skill_plan.is_empty() {
+                                    ui.add_space(2.0);
+                                    render_skill_plan(ui, &x.skill_plan, x.level);
                                 }
-                                if state.settings.hud_item_goal {
-                                    ui.add_space(5.0);
-                                    ui.label(
-                                        RichText::new("INVENTORY").size(10.0).strong().color(GOLD),
-                                    );
-                                    if let Some(live) = live_ref {
-                                        let equipped: Vec<_> = live
-                                            .active_player
-                                            .items
-                                            .iter()
-                                            .filter(|it| it.item_id > 0)
-                                            .take(7)
-                                            .collect();
-                                        if equipped.is_empty() {
-                                            ui.label(
-                                                RichText::new("No items yet")
-                                                    .size(10.0)
-                                                    .color(MUTED),
-                                            );
-                                        } else {
-                                            for item in equipped {
-                                                let name = if item.display_name.is_empty() {
-                                                    items::item_name(item.item_id)
-                                                } else {
-                                                    item.display_name.clone()
-                                                };
-                                                let text_label = if item.count > 1 {
-                                                    format!("{name} ×{}", item.count)
-                                                } else {
-                                                    name
-                                                };
-                                                ui.label(
-                                                    RichText::new(text_label)
-                                                        .size(10.0)
-                                                        .color(SECONDARY),
-                                                );
-                                            }
+                            }
+                            if state.settings.hud_item_goal {
+                                ui.add_space(6.0);
+                                ui.label(caption("ITEMS"));
+                                if let Some(live) = live_ref {
+                                    let equipped: Vec<_> = live
+                                        .active_player
+                                        .items
+                                        .iter()
+                                        .filter(|it| it.item_id > 0)
+                                        .take(7)
+                                        .collect();
+                                    if equipped.is_empty() {
+                                        ui.label(styled("No items yet", SIZE_SMALL, LABEL));
+                                    } else {
+                                        for item in equipped {
+                                            let name = if item.display_name.is_empty() {
+                                                items::item_name(item.item_id)
+                                            } else {
+                                                item.display_name.clone()
+                                            };
+                                            let text_label = if item.count > 1 {
+                                                format!("{name} ×{}", item.count)
+                                            } else {
+                                                name
+                                            };
+                                            ui.label(styled(text_label, SIZE_BODY, TEXT_DIM));
                                         }
                                     }
                                 }
-                                if state.settings.hud_trinket_reminder
-                                    && missing_trinket_reminder(live_ref)
-                                {
-                                    ui.add_space(5.0);
-                                    ui.label(
-                                        RichText::new("TRINKET AVAILABLE")
-                                            .size(10.0)
-                                            .strong()
-                                            .color(GOLD),
-                                    );
-                                }
-                                // Active-game live coaching gate (LIVE_COACH_ENABLED == false)
-                                if LIVE_COACH_ENABLED && state.effective_live_coaching_enabled() {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("LIVE COACH INSIGHT")
-                                            .size(9.5)
-                                            .strong()
-                                            .color(CYAN),
-                                    );
-                                }
-                            });
+                            }
+                            if state.settings.hud_trinket_reminder
+                                && missing_trinket_reminder(live_ref)
+                            {
+                                ui.add_space(6.0);
+                                chip(ui, "Trinket available", WARN);
+                            }
+                            // Active-game live coaching gate (LIVE_COACH_ENABLED == false)
+                            if LIVE_COACH_ENABLED && state.effective_live_coaching_enabled() {
+                                ui.add_space(4.0);
+                                ui.label(caption("LIVE COACH INSIGHT"));
+                            }
+                        });
                     },
                 );
                 remember_drag(
@@ -1196,6 +1275,8 @@ pub fn render_overlay_ui(
                 let relic_id = Id::unique("riftcore-hud-aram-relics");
                 let relic_size = measured_size(&ctx, relic_id, Vec2::new(220.0, 100.0));
                 let mut relic_default = default_relic_pos(area);
+                // Lined up with the other panels of the left column.
+                relic_default.x = area.left() + 18.0;
                 if let Some(bottom) = left_bottom {
                     relic_default.y = relic_default.y.max(bottom + PANEL_GAP);
                 }
@@ -1235,7 +1316,7 @@ pub fn render_overlay_ui(
             // Toolbar: top-centre under the scoreboard or top bar; with the pill or card at the
             // top right it takes the top centre, left of that panel. Never over League's HUD.
             let toolbar_id = Id::unique("riftcore-hud-bottom");
-            let toolbar_size = measured_size(&ctx, toolbar_id, Vec2::new(460.0, 38.0));
+            let toolbar_size = measured_size(&ctx, toolbar_id, Vec2::new(420.0, 34.0));
             let toolbar_top = match (mode, top_centre) {
                 (HudPresentationMode::Integrated, Some(top)) => Pos2::new(
                     area.center().x,
@@ -1271,65 +1352,42 @@ pub fn render_overlay_ui(
             let gold_on = state.settings.hud_item_value_diff
                 && live_ref.is_some_and(|g| benchmarks::item_value_board(g).is_some());
             let scout_on = state.settings.hud_loading_scout;
-            let toolbar_resp =
-                show_settled(&ctx, toolbar_id, toolbar_area.movable(edit), |ui| {
-                    Frame::new()
-                        .fill(panel_fill(state.settings.opacity, 218))
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("ALT + ~  HUD")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(CYAN),
-                                );
-                                ui.label(
-                                    RichText::new("ALT + SHIFT + ~  INPUT")
-                                        .size(10.0)
-                                        .color(SECONDARY),
-                                );
-                                if !state.passthrough_active {
-                                    ui.label(
-                                        RichText::new("SMART INPUT").size(9.0).strong().color(GOLD),
-                                    );
+            let toolbar_resp = show_settled(&ctx, toolbar_id, toolbar_area.movable(edit), |ui| {
+                panel_frame(opacity)
+                    .inner_margin(STRIP_MARGIN)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // Smart input: lit while the HUD takes the mouse. The hotkeys
+                            // are in its tooltip rather than always on screen.
+                            input_status_dot(ui, !state.passthrough_active);
+                            let mut drawer_button = |ui: &mut egui::Ui, label, which| {
+                                let open = drawer_open(state, which);
+                                if hud_button(ui, label, open).clicked() {
+                                    open_only_drawer(state, (!open).then_some(which));
+                                    if which == Drawer::Scout && open {
+                                        state.scout_dismissed = true;
+                                    }
                                 }
-                                let mut drawer_button =
-                                    |ui: &mut egui::Ui, label, which, accent| {
-                                        let open = drawer_open(state, which);
-                                        if overlay_button(ui, label, open, accent).clicked() {
-                                            open_only_drawer(state, (!open).then_some(which));
-                                            if which == Drawer::Scout && open {
-                                                state.scout_dismissed = true;
-                                            }
-                                        }
-                                    };
-                                if cards_on {
-                                    drawer_button(ui, "MAYHEM CARDS", Drawer::Cards, GOLD);
-                                }
-                                drawer_button(ui, "BUILD", Drawer::Build, CYAN);
-                                drawer_button(ui, "TIMERS", Drawer::Timers, GOLD);
-                                if gold_on {
-                                    drawer_button(ui, "GOLD DIFF", Drawer::Gold, GOLD);
-                                }
-                                if scout_on {
-                                    drawer_button(ui, "SCOUT", Drawer::Scout, CYAN);
-                                }
-                                if let Some((step, camp, remaining, active)) = jungle_status {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "JG #{step} {camp} {}{}",
-                                            if active { "NOW " } else { "IN " },
-                                            format_clock(remaining)
-                                        ))
-                                        .size(9.5)
-                                        .color(if active { GREEN } else { SECONDARY }),
-                                    );
-                                }
-                            });
+                            };
+                            if cards_on {
+                                drawer_button(ui, "Cards", Drawer::Cards);
+                            }
+                            drawer_button(ui, "Build", Drawer::Build);
+                            drawer_button(ui, "Timers", Drawer::Timers);
+                            if gold_on {
+                                drawer_button(ui, "Gold diff", Drawer::Gold);
+                            }
+                            if scout_on {
+                                drawer_button(ui, "Scout", Drawer::Scout);
+                            }
+                            if let Some((step, camp, remaining, active)) = jungle_status {
+                                ui.add_space(4.0);
+                                ui.label(jungle_step_text(step, camp, remaining, active));
+                            }
                         });
-                });
+                    });
+            });
             remember_drag(
                 &mut state.settings.hud_positions,
                 &mut state.pending_actions.updated_positions,
@@ -1391,6 +1449,46 @@ pub fn render_overlay_ui(
 
 /// Width of the tactical card (TACTICAL CARD style), in points.
 const CARD_PANEL_WIDTH: f32 = 300.0;
+
+/// The tactical card's stat columns (they add up to [`CARD_PANEL_WIDTH`]).
+const CARD_COLUMNS: [f32; 5] = [70.0, 50.0, 62.0, 58.0, 60.0];
+
+/// Corner radius of the pill style (half the strip's height: a full pill).
+const PILL_RADIUS: u8 = 16;
+
+/// Width of the champion names in the ally ult panel, in points.
+const ALLY_NAME_WIDTH: f32 = 80.0;
+
+/// Toolbar jungle-route step: "JG 1 Red Buff in 01:27" (the step in progress in the accent).
+fn jungle_step_text(step: usize, camp: &str, remaining: u64, active: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        "JG",
+        0.0,
+        TextFormat {
+            extra_letter_spacing: 0.5,
+            ..TextFormat::simple(FontId::proportional(SIZE_CAPTION), LABEL)
+        },
+    );
+    job.append(
+        &format!("{step} {camp}"),
+        5.0,
+        TextFormat::simple(FontId::proportional(SIZE_SMALL), TEXT_DIM),
+    );
+    job.append(
+        &format!(
+            "{} {}",
+            if active { "now" } else { "in" },
+            format_clock(remaining)
+        ),
+        5.0,
+        TextFormat::simple(
+            FontId::proportional(SIZE_SMALL),
+            if active { ACCENT } else { TEXT },
+        ),
+    );
+    job
+}
 
 /// Augment cards are offered only where augments exist (ARAM Mayhem, Arena) or in preview.
 fn cards_available(state: &OverlayRenderState) -> bool {
@@ -1461,11 +1559,11 @@ const SCOUT_COLUMN_WIDTH: f32 = 258.0;
 /// The scouting drawer opens by itself until this game second (loading screen and fountain).
 const SCOUT_AUTO_SECS: u64 = 75;
 
-/// Green when ahead, red when behind, plain when level.
+/// Accent when ahead, red when behind, plain when level.
 fn diff_color(diff: i64) -> Color32 {
     match diff.signum() {
-        1 => GREEN,
-        -1 => RED,
+        1 => ACCENT,
+        -1 => BAD,
         _ => TEXT,
     }
 }
@@ -1490,55 +1588,43 @@ fn short_name(name: &str) -> String {
 }
 
 /// Upcoming skill points (ability letter over the level it is taken at); a point you can
-/// spend now is highlighted.
+/// spend now is lit in the accent.
 fn render_skill_plan(ui: &mut egui::Ui, plan: &[(u32, &'static str)], level: u32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("NEXT").size(8.5).strong().color(MUTED));
+        ui.label(caption("NEXT"));
+        ui.add_space(2.0);
         for &(at, slot) in plan {
             let now = at <= level;
-            let color = if now {
-                GOLD
-            } else if slot == "R" {
-                CYAN
+            let (fill, letter, number) = if now {
+                (tint(ACCENT, 40), ACCENT, ACCENT)
             } else {
-                SECONDARY
+                (CONTROL, TEXT, LABEL)
             };
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, 26.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 28.0), egui::Sense::hover());
             let painter = ui.painter();
-            painter.rect(
-                rect,
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    if now { 60 } else { 18 },
-                ),
-                Stroke::new(1.0, color),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), fill);
             painter.text(
-                rect.center_top() + Vec2::new(0.0, 2.0),
+                rect.center_top() + Vec2::new(0.0, 3.0),
                 egui::Align2::CENTER_TOP,
                 slot,
-                egui::FontId::proportional(11.0),
-                color,
+                FontId::proportional(11.5),
+                letter,
             );
             painter.text(
-                rect.center_bottom() - Vec2::new(0.0, 2.0),
+                rect.center_bottom() - Vec2::new(0.0, 3.0),
                 egui::Align2::CENTER_BOTTOM,
                 at.to_string(),
-                egui::FontId::proportional(8.0),
-                if now { GOLD } else { MUTED },
+                FontId::proportional(8.5),
+                number,
             );
         }
     });
 }
 
-/// Lane CS difference over time: a line around a zero baseline.
-fn cs_sparkline(ui: &mut egui::Ui, samples: &[(u64, i32)], color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(84.0, 18.0), egui::Sense::hover());
+/// Lane CS difference over time, `width` points wide: a line around a zero baseline.
+fn cs_sparkline(ui: &mut egui::Ui, samples: &[(u64, i32)], width: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.0), egui::Sense::hover());
     if samples.len() < 2 {
         return;
     }
@@ -1555,7 +1641,7 @@ fn cs_sparkline(ui: &mut egui::Ui, samples: &[(u64, i32)], color: Color32) {
     let y = |d: i32| rect.center().y - d as f32 / peak * half;
     painter.line_segment(
         [Pos2::new(rect.left(), y(0)), Pos2::new(rect.right(), y(0))],
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, DIVIDER),
     );
     let points: Vec<Pos2> = samples
         .iter()
@@ -1572,65 +1658,45 @@ fn render_benchmark_panel(
     cs_diff: Option<i32>,
     opacity: f32,
 ) {
-    Frame::new()
-        .fill(panel_fill(opacity, 226))
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(9))
-        .show(ui, |ui| {
-            ui.set_min_width(176.0);
-            egui::Grid::new("riftcore-benchmark-grid")
-                .num_columns(3)
-                .min_row_height(14.0)
-                .spacing([12.0, 1.0])
-                .show(ui, |ui| {
-                    ui.label(RichText::new("BENCHMARK").size(9.5).strong().color(CYAN));
-                    ui.label(RichText::new("YOU").size(8.5).strong().color(MUTED));
-                    ui.label(
-                        RichText::new(short_name(&bench.versus))
-                            .size(8.5)
-                            .strong()
-                            .color(MUTED),
-                    );
-                    ui.end_row();
-                    for line in &bench.lines {
-                        let color = match line.ahead() {
-                            Some(true) => GREEN,
-                            Some(false) => RED,
-                            None => TEXT,
-                        };
-                        ui.label(RichText::new(line.label).size(9.0).strong().color(MUTED));
-                        ui.label(
-                            RichText::new(line.format(line.you))
-                                .size(10.5)
-                                .monospace()
-                                .strong()
-                                .color(color),
-                        );
-                        ui.label(
-                            RichText::new(line.format(line.them))
-                                .size(10.0)
-                                .monospace()
-                                .color(SECONDARY),
-                        );
-                        ui.end_row();
-                    }
-                });
-            if let Some(diff) = cs_diff {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("CS DIFF").size(9.0).strong().color(MUTED));
-                    let color = diff_color(diff as i64);
-                    ui.label(
-                        RichText::new(format!("{diff:+}"))
-                            .size(10.5)
-                            .monospace()
-                            .strong()
-                            .color(color),
-                    );
-                    cs_sparkline(ui, &history.samples, color);
-                });
-            }
+    /// Columns: the stat, you, them.
+    const WIDTHS: [f32; 3] = [64.0, 40.0, 60.0];
+    panel_frame(opacity).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        row(ui, 15.0, 8.0, |ui| {
+            cell(ui, WIDTHS[0], caption("BENCHMARK"));
+            cell(ui, WIDTHS[1], caption("YOU"));
+            cell(ui, WIDTHS[2], caption(&short_name(&bench.versus)));
         });
+        for line in &bench.lines {
+            let color = match line.ahead() {
+                Some(true) => ACCENT,
+                Some(false) => BAD,
+                None => TEXT,
+            };
+            row(ui, 15.0, 8.0, |ui| {
+                cell(ui, WIDTHS[0], caption(line.label));
+                cell(
+                    ui,
+                    WIDTHS[1],
+                    styled(line.format(line.you), SIZE_BODY, color),
+                );
+                cell(
+                    ui,
+                    WIDTHS[2],
+                    styled(line.format(line.them), SIZE_BODY, TEXT_DIM),
+                );
+            });
+        }
+        if let Some(diff) = cs_diff {
+            ui.add_space(3.0);
+            let color = diff_color(diff as i64);
+            row(ui, 18.0, 8.0, |ui| {
+                cell(ui, WIDTHS[0], caption("CS DIFF"));
+                cell(ui, WIDTHS[1], styled(format!("{diff:+}"), SIZE_BODY, color));
+                cs_sparkline(ui, &history.samples, WIDTHS[2], color);
+            });
+        }
+    });
 }
 
 /// Item value difference: item gold held per lane matchup and per team.
@@ -1648,109 +1714,71 @@ fn render_gold_drawer(
     else {
         return;
     };
+    /// Columns: your laner, their item gold, the difference, the opponent's item gold, them.
+    const WIDTHS: [f32; 5] = [84.0, 42.0, 46.0, 42.0, 84.0];
+    const GAP: f32 = 8.0;
     let id = Id::unique("riftcore-overlay-gold");
-    let size = measured_size(ctx, id, Vec2::new(340.0, 210.0));
+    let size = measured_size(ctx, id, Vec2::new(356.0, 200.0));
     let (pos, _) = drawer_place(state, "gold", area, slot, size);
     let mut close = false;
     let area_builder = overlay_area(id)
         .current_pos(pos)
         .movable(state.settings.hud_edit_layout);
     let resp = show_settled(ctx, id, area_builder, |ui| {
-        Frame::new()
-            .fill(panel_fill(state.settings.opacity, 246))
-            .stroke(Stroke::new(1.0, GOLD))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(314.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ITEM VALUE DIFFERENCE")
-                            .size(9.5)
-                            .strong()
-                            .color(GOLD),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = overlay_button(ui, "×", false, RED).clicked();
-                    });
-                });
-                let team = board.team_diff();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("TEAM").size(9.0).strong().color(MUTED));
-                    ui.label(
-                        RichText::new(benchmarks::format_gold(board.ally_total as u64))
-                            .size(12.0)
-                            .strong()
-                            .color(CYAN),
-                    );
-                    ui.label(
-                        RichText::new(benchmarks::format_gold_diff(team))
-                            .size(12.0)
-                            .strong()
-                            .color(diff_color(team)),
-                    );
-                    ui.label(
-                        RichText::new(benchmarks::format_gold(board.enemy_total as u64))
-                            .size(12.0)
-                            .strong()
-                            .color(RED),
-                    );
-                });
-                ui.add_space(4.0);
-                egui::Grid::new("riftcore-gold-grid")
-                    .num_columns(5)
-                    .min_row_height(15.0)
-                    .spacing([10.0, 3.0])
-                    .show(ui, |ui| {
-                        for row in &board.rows {
-                            let name_color = if row.is_me { CYAN } else { TEXT };
-                            let (ally_name, ally_gold) = row
-                                .ally
-                                .as_ref()
-                                .map(|(n, g)| (n.as_str(), benchmarks::format_gold(*g as u64)))
-                                .unwrap_or(("—", String::new()));
-                            let (enemy_name, enemy_gold) = row
-                                .enemy
-                                .as_ref()
-                                .map(|(n, g)| (n.as_str(), benchmarks::format_gold(*g as u64)))
-                                .unwrap_or(("—", String::new()));
-                            ui.label(
-                                RichText::new(ally_name)
-                                    .size(10.0)
-                                    .strong()
-                                    .color(name_color),
-                            );
-                            ui.label(
-                                RichText::new(ally_gold)
-                                    .size(10.0)
-                                    .monospace()
-                                    .color(SECONDARY),
-                            );
-                            let diff = row.diff();
-                            ui.label(
-                                RichText::new(benchmarks::format_gold_diff(diff))
-                                    .size(10.5)
-                                    .monospace()
-                                    .strong()
-                                    .color(diff_color(diff)),
-                            );
-                            ui.label(
-                                RichText::new(enemy_gold)
-                                    .size(10.0)
-                                    .monospace()
-                                    .color(SECONDARY),
-                            );
-                            ui.label(RichText::new(enemy_name).size(10.0).color(TEXT));
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new("Shop value of items held. Unspent gold is not shown.")
-                        .size(8.5)
-                        .color(MUTED),
+        panel_frame(state.settings.opacity).show(ui, |ui| {
+            ui.set_width(WIDTHS.iter().sum::<f32>() + GAP * (WIDTHS.len() - 1) as f32);
+            close = drawer_header(ui, "ITEM VALUE DIFFERENCE", None);
+            ui.add_space(2.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Team totals first, then each lane: your item gold, the difference, theirs.
+            let team = board.team_diff();
+            row(ui, 20.0, GAP, |ui| {
+                cell(ui, WIDTHS[0], caption("TEAM"));
+                let ally_total = benchmarks::format_gold(board.ally_total as u64);
+                cell(ui, WIDTHS[1], styled(ally_total, SIZE_VALUE, TEXT));
+                let team_diff = benchmarks::format_gold_diff(team);
+                cell(
+                    ui,
+                    WIDTHS[2],
+                    styled(team_diff, SIZE_VALUE, diff_color(team)),
                 );
+                let enemy_total = benchmarks::format_gold(board.enemy_total as u64);
+                cell(ui, WIDTHS[3], styled(enemy_total, SIZE_VALUE, TEXT));
             });
+            for lane in &board.rows {
+                // Your own lane is marked with the accent.
+                let name_color = if lane.is_me { ACCENT } else { TEXT };
+                let (ally_name, ally_gold) = lane
+                    .ally
+                    .as_ref()
+                    .map(|(n, g)| (n.as_str(), benchmarks::format_gold(*g as u64)))
+                    .unwrap_or(("—", String::new()));
+                let (enemy_name, enemy_gold) = lane
+                    .enemy
+                    .as_ref()
+                    .map(|(n, g)| (n.as_str(), benchmarks::format_gold(*g as u64)))
+                    .unwrap_or(("—", String::new()));
+                let diff = lane.diff();
+                row(ui, 17.0, GAP, |ui| {
+                    cell(ui, WIDTHS[0], styled(ally_name, SIZE_BODY, name_color));
+                    cell(ui, WIDTHS[1], styled(ally_gold, SIZE_BODY, TEXT_DIM));
+                    let diff_text = benchmarks::format_gold_diff(diff);
+                    cell(
+                        ui,
+                        WIDTHS[2],
+                        styled(diff_text, SIZE_BODY, diff_color(diff)),
+                    );
+                    cell(ui, WIDTHS[3], styled(enemy_gold, SIZE_BODY, TEXT_DIM));
+                    cell(ui, WIDTHS[4], styled(enemy_name, SIZE_BODY, TEXT));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(styled(
+                "Shop value of items held; unspent gold is not counted.",
+                SIZE_CAPTION,
+                LABEL,
+            ));
+        });
     });
     interactive_rects_out.push(resp.response.rect);
     remember_drag(
@@ -1764,59 +1792,33 @@ fn render_gold_drawer(
     }
 }
 
-/// A small tag pill that `horizontal_wrapped` moves to the next line as a whole.
-fn tag_chip(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.add(
-        egui::Button::new(RichText::new(text).size(9.0).strong().color(color))
-            .wrap_mode(egui::TextWrapMode::Extend)
-            .fill(Color32::from_rgba_unmultiplied(
-                color.r(),
-                color.g(),
-                color.b(),
-                24,
-            ))
-            .stroke(Stroke::new(1.0, color))
-            .corner_radius(CornerRadius::same(8))
-            .sense(egui::Sense::hover()),
-    );
-}
-
 /// One scouted player: name, rank, champion experience, recent form and tags.
 fn render_scout_card(ui: &mut egui::Ui, card: &ScoutCard) {
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(15, 24, 42, 200))
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(RAISED)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(7))
+        .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            // Column width minus this frame's margin and stroke.
+            // Column width minus this frame's margin.
             ui.set_width(SCOUT_COLUMN_WIDTH - 16.0);
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(card.display_name())
-                        .size(10.5)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new(&card.champion_name)
-                        .size(9.5)
-                        .color(SECONDARY),
-                );
+                ui.label(styled(card.display_name(), SIZE_BODY, TEXT));
+                ui.label(styled(&card.champion_name, SIZE_SMALL, TEXT_DIM));
             });
             if let Some(error) = card.error.as_deref() {
-                ui.label(RichText::new(error).size(9.0).color(RED));
+                ui.label(styled(error, SIZE_SMALL, BAD));
                 return;
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&card.rank).size(9.5).strong().color(GOLD));
+                ui.label(styled(&card.rank, SIZE_SMALL, TEXT));
                 if let Some(wr) = card.ranked_win_rate() {
                     let (w, l) = card.ranked_record.unwrap_or_default();
-                    ui.label(
-                        RichText::new(format!("{wr}% · {w}W {l}L"))
-                            .size(9.0)
-                            .color(if wr >= 50 { GREEN } else { SECONDARY }),
-                    );
+                    ui.label(styled(
+                        format!("{wr}% · {w}W {l}L"),
+                        SIZE_SMALL,
+                        if wr >= 50 { ACCENT } else { TEXT_DIM },
+                    ));
                 }
             });
             let mut facts = Vec::new();
@@ -1833,18 +1835,18 @@ fn render_scout_card(ui: &mut egui::Ui, card: &ScoutCard) {
                 facts.push(format!("{kda:.1} KDA"));
             }
             if !facts.is_empty() {
-                ui.label(RichText::new(facts.join(" · ")).size(8.5).color(SECONDARY));
+                ui.label(styled(facts.join(" · "), SIZE_SMALL, TEXT_DIM));
             }
             if !card.tags.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                     for tag in &card.tags {
                         let color = match tag.tone {
-                            TagTone::Good => GREEN,
-                            TagTone::Bad => RED,
-                            TagTone::Neutral => SECONDARY,
+                            TagTone::Good => ACCENT,
+                            TagTone::Bad => BAD,
+                            TagTone::Neutral => TEXT_DIM,
                         };
-                        tag_chip(ui, &tag.text, color);
+                        chip(ui, &tag.text, color);
                     }
                 });
             }
@@ -1867,59 +1869,42 @@ fn render_scout_drawer(
         .current_pos(pos)
         .movable(state.settings.hud_edit_layout);
     let resp = show_settled(ctx, id, area_builder, |ui| {
-        Frame::new()
-            .fill(panel_fill(state.settings.opacity, 246))
-            .stroke(Stroke::new(1.0, CYAN))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(2.0 * SCOUT_COLUMN_WIDTH + 8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("SCOUTING").size(10.0).strong().color(CYAN));
-                    if let Some(status) = state.scout_status.as_deref() {
-                        ui.label(RichText::new(status).size(9.0).color(SECONDARY));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = overlay_button(ui, "×", false, RED).clicked();
+        panel_frame(state.settings.opacity).show(ui, |ui| {
+            ui.set_width(2.0 * SCOUT_COLUMN_WIDTH + 8.0);
+            close = drawer_header(ui, "SCOUTING", state.scout_status.as_deref());
+            if state.scouting.is_empty() {
+                if state.scout_status.is_none() {
+                    ui.label(styled(
+                        "Scouting starts when the match loads.",
+                        SIZE_SMALL,
+                        TEXT_DIM,
+                    ));
+                }
+                return;
+            }
+            let list_height = (bottom_limit - ui.cursor().top() - 16.0).clamp(120.0, 640.0);
+            ScrollArea::vertical()
+                .id_salt("overlay-scout-cards")
+                .max_height(list_height)
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        for (ally, title) in [(true, "ALLIES"), (false, "ENEMIES")] {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(SCOUT_COLUMN_WIDTH, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(SCOUT_COLUMN_WIDTH);
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.label(caption(title));
+                                    for card in state.scouting.iter().filter(|c| c.ally == ally) {
+                                        render_scout_card(ui, card);
+                                    }
+                                },
+                            );
+                        }
                     });
                 });
-                if state.scouting.is_empty() {
-                    if state.scout_status.is_none() {
-                        ui.label(
-                            RichText::new("Scouting starts when the match loads.")
-                                .size(9.5)
-                                .color(MUTED),
-                        );
-                    }
-                    return;
-                }
-                let list_height = (bottom_limit - ui.cursor().top() - 16.0).clamp(120.0, 640.0);
-                ScrollArea::vertical()
-                    .id_salt("overlay-scout-cards")
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            for (ally, title, accent) in
-                                [(true, "ALLIES", CYAN), (false, "ENEMIES", RED)]
-                            {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(SCOUT_COLUMN_WIDTH, 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(SCOUT_COLUMN_WIDTH);
-                                        ui.label(
-                                            RichText::new(title).size(9.0).strong().color(accent),
-                                        );
-                                        for card in state.scouting.iter().filter(|c| c.ally == ally)
-                                        {
-                                            render_scout_card(ui, card);
-                                        }
-                                    },
-                                );
-                            }
-                        });
-                    });
-            });
+        });
     });
     interactive_rects_out.push(resp.response.rect);
     remember_drag(
@@ -1941,33 +1926,22 @@ fn render_objectives_dock(
     settings: &OverlayPanelSettings,
     now_secs: f64,
 ) {
-    let zoom = settings.hud_minimap_zoom.clamp(0.75, 1.35);
-    Frame::new()
-        .fill(panel_fill(settings.opacity, 212))
-        .stroke(Stroke::new(1.0, BORDER))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(150.0 * zoom);
-            ui.label(RichText::new("OBJECTIVES").size(10.0).strong().color(CYAN));
-            if !settings.hud_objective_timers {
-                return;
-            }
-            let Some(live) = live else {
-                return;
-            };
-            for timer in live.objective_timers_at(now_secs) {
-                ui.label(
-                    RichText::new(format!(
-                        "{:<8} {}",
-                        timer.label,
-                        timer.formatted_remaining()
-                    ))
-                    .size((11.0 * zoom).clamp(9.0, 15.0))
-                    .monospace()
-                    .color(TEXT),
-                );
-            }
-        });
+    let zoom = if settings.hud_minimap_zoom.is_nan() {
+        1.0
+    } else {
+        settings.hud_minimap_zoom.clamp(0.75, 1.35)
+    };
+    panel_frame(settings.opacity).show(ui, |ui| {
+        ui.set_min_width(140.0 * zoom);
+        ui.label(caption("OBJECTIVES"));
+        if !settings.hud_objective_timers {
+            return;
+        }
+        let Some(live) = live else {
+            return;
+        };
+        objective_rows(ui, &live.objective_timers_at(now_secs), zoom);
+    });
 }
 
 /// Where a drawer goes: its saved spot (kept on screen, may use the space down to the
@@ -2000,70 +1974,54 @@ fn render_aram_relic_timers(
 ) {
     /// Longest relic respawn the entry box accepts (anything else is a typo).
     const MAX_RELIC_SECS: u64 = 600;
-    Frame::new()
-        .fill(panel_fill(opacity, 232))
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("ARAM HEALTH RELIC TIMERS")
-                    .size(10.0)
-                    .strong()
-                    .color(CYAN),
+    panel_frame(opacity).show(ui, |ui| {
+        ui.label(caption("HEALTH RELICS"));
+        ui.horizontal(|ui| {
+            ui.label(styled("Respawn", SIZE_SMALL, TEXT_DIM));
+            ui.add(
+                egui::TextEdit::singleline(relic_seconds)
+                    .hint_text("sec")
+                    .desired_width(40.0)
+                    .font(FontId::proportional(SIZE_BODY))
+                    .text_color(TEXT),
             );
-            ui.label(
-                RichText::new("Manual countdown from displayed respawn seconds")
-                    .size(8.5)
-                    .color(MUTED),
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Respawn s").size(9.5).color(SECONDARY));
-                ui.add_sized(
-                    [72.0, 24.0],
-                    egui::TextEdit::singleline(relic_seconds).hint_text("seconds"),
-                );
-            });
-            let mut sides = ["LEFT", "RIGHT"].map(|side| {
-                let key = format!("aram-relic-{side}");
-                let remaining = timer_left(timers, &key, now);
-                (side, key, remaining)
-            });
-            sides.sort_by_key(|(_, _, remaining)| soonest_first(*remaining));
-            ui.horizontal(|ui| {
-                for (side, key, remaining) in sides {
-                    if remaining > 0 {
-                        ui.label(
-                            RichText::new(format!("{side} {}", format_clock(remaining)))
-                                .size(9.5)
-                                .monospace()
-                                .color(GREEN),
-                        );
-                        if overlay_button(ui, "RESET", false, SECONDARY).clicked() {
-                            timers.remove(&key);
-                        }
-                    } else {
-                        let secs = relic_seconds
-                            .trim()
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|s| (1..=MAX_RELIC_SECS).contains(s));
-                        let label = format!("START {side}");
-                        if ui
-                            .add_enabled(
-                                secs.is_some(),
-                                egui::Button::new(RichText::new(label).size(9.5).color(GOLD)),
-                            )
-                            .clicked()
-                        {
-                            if let Some(s) = secs {
-                                timers.insert(key, now + s as f64);
-                            }
+            ui.label(styled("s", SIZE_SMALL, LABEL));
+        });
+        let mut sides = ["LEFT", "RIGHT"].map(|side| {
+            let key = format!("aram-relic-{side}");
+            let remaining = timer_left(timers, &key, now);
+            (side, key, remaining)
+        });
+        sides.sort_by_key(|(_, _, remaining)| soonest_first(*remaining));
+        ui.horizontal(|ui| {
+            for (side, key, remaining) in sides {
+                if remaining > 0 {
+                    ui.label(value_with_unit(&format_clock(remaining), TEXT, side, true));
+                    if hud_button(ui, "Reset", false).clicked() {
+                        timers.remove(&key);
+                    }
+                } else {
+                    let secs = relic_seconds
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|s| (1..=MAX_RELIC_SECS).contains(s));
+                    let label = format!("Start {}", side.to_ascii_lowercase());
+                    if ui
+                        .add_enabled(
+                            secs.is_some(),
+                            egui::Button::new(RichText::new(label).size(SIZE_BODY)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(s) = secs {
+                            timers.insert(key, now + s as f64);
                         }
                     }
                 }
-            });
+            }
         });
+    });
 }
 
 /// Cards drawer, centred at the top of `slot` and no taller than it (in compact modes the
@@ -2088,43 +2046,26 @@ fn render_mayhem_drawer(
             .order(egui::Order::Foreground)
             .fixed_pos(pos),
         |ui| {
-            Frame::new()
-                .fill(panel_fill(state.settings.opacity, 248))
-                .stroke(Stroke::new(1.0, GOLD))
-                .corner_radius(CornerRadius::same(14))
+            panel_frame(state.settings.opacity)
                 .inner_margin(Margin::same(MARGIN as i8))
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("MAYHEM & ARENA")
-                                    .size(9.0)
-                                    .strong()
-                                    .color(GOLD),
-                            );
-                            ui.label(
-                                RichText::new("Augment guide")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(TEXT),
-                            );
+                            ui.label(caption("MAYHEM & ARENA"));
+                            ui.label(styled("Augment guide", SIZE_TITLE, TEXT));
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if overlay_button(ui, "CLOSE", false, SECONDARY).clicked() {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if close_button(ui).clicked() {
                                 state.show_mayhem_cards = false;
                             }
                         });
                     });
+                    ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         for mode in ["Both", "ARAM", "Arena"] {
-                            if overlay_button(
-                                ui,
-                                &mode.to_ascii_uppercase(),
-                                state.mayhem_mode.eq_ignore_ascii_case(mode),
-                                GOLD,
-                            )
-                            .clicked()
+                            if hud_button(ui, mode, state.mayhem_mode.eq_ignore_ascii_case(mode))
+                                .clicked()
                             {
                                 state.mayhem_mode = mode.to_string();
                             }
@@ -2133,17 +2074,19 @@ fn render_mayhem_drawer(
                     ui.add(
                         egui::TextEdit::singleline(&mut state.mayhem_search)
                             .hint_text("Search augments or champion fit…")
-                            .desired_width(ui.available_width()),
+                            .desired_width(ui.available_width())
+                            .font(FontId::proportional(SIZE_BODY))
+                            .text_color(TEXT),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        for tier in ["ALL", "Prismatic", "Gold", "Silver"] {
-                            if overlay_button(
-                                ui,
-                                &tier.to_ascii_uppercase(),
-                                state.mayhem_tier.eq_ignore_ascii_case(tier),
-                                CYAN,
-                            )
-                            .clicked()
+                        for (tier, label) in [
+                            ("ALL", "All"),
+                            ("Prismatic", "Prismatic"),
+                            ("Gold", "Gold"),
+                            ("Silver", "Silver"),
+                        ] {
+                            if hud_button(ui, label, state.mayhem_tier.eq_ignore_ascii_case(tier))
+                                .clicked()
                             {
                                 state.mayhem_tier = tier.to_string();
                             }
@@ -2162,44 +2105,34 @@ fn render_mayhem_drawer(
                         .max_height(list_height)
                         .show(ui, |ui| {
                             if filtered.is_empty() {
-                                ui.label(
-                                    RichText::new("No augments match those filters.")
-                                        .size(10.0)
-                                        .color(SECONDARY),
-                                );
+                                ui.label(styled(
+                                    "No augments match those filters.",
+                                    SIZE_BODY,
+                                    TEXT_DIM,
+                                ));
                             }
                             for card in filtered {
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 Frame::new()
-                                    .fill(CARD_BG)
-                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .fill(RAISED)
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(&card.name)
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(TEXT),
-                                            );
-                                            ui.label(
-                                                RichText::new(card.tier.as_str())
-                                                    .size(9.0)
-                                                    .color(GOLD),
-                                            );
-                                            ui.label(
-                                                RichText::new(card.mode.as_str())
-                                                    .size(8.5)
-                                                    .color(CYAN),
-                                            );
+                                            ui.label(styled(&card.name, 11.0, TEXT));
+                                            ui.label(styled(
+                                                format!(
+                                                    "{} · {}",
+                                                    card.tier.as_str(),
+                                                    card.mode.as_str()
+                                                ),
+                                                SIZE_SMALL,
+                                                LABEL,
+                                            ));
                                         });
-                                        ui.label(
-                                            RichText::new(&card.archetype)
-                                                .size(9.0)
-                                                .color(SECONDARY),
-                                        );
-                                        ui.label(RichText::new(&card.tip).size(9.5).color(TEXT));
+                                        ui.label(styled(&card.archetype, SIZE_SMALL, TEXT_DIM));
+                                        ui.label(styled(&card.tip, SIZE_SMALL, TEXT));
                                     });
                             }
                         });
@@ -2233,92 +2166,77 @@ fn render_build_drawer(
         .current_pos(pos)
         .movable(state.settings.hud_edit_layout);
     let resp = show_settled(ctx, id, area_builder, |ui| {
-        Frame::new()
-            .fill(panel_fill(state.settings.opacity, 246))
-            .stroke(Stroke::new(1.0, CYAN))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(292.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("PERSONAL BUILD")
-                                .size(9.0)
-                                .strong()
-                                .color(CYAN),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} · {}", champ.name, build.role))
-                                .size(15.0)
-                                .strong()
-                                .color(TEXT),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = overlay_button(ui, "×", false, RED).clicked();
-                    });
+        panel_frame(state.settings.opacity).show(ui, |ui| {
+            ui.set_width(292.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(caption("PERSONAL BUILD"));
+                    ui.label(styled(
+                        format!("{} · {}", champ.name, build.role),
+                        SIZE_TITLE,
+                        TEXT,
+                    ));
                 });
-                if let Some(&target_item) = build.core_items.get(1).or(build.core_items.first()) {
-                    ui.label(
-                        RichText::new(format!(
-                            "NEXT CORE TARGET  ·  {}  ·  {current_gold}g held",
-                            items::item_name(target_item)
-                        ))
-                        .size(10.0)
-                        .strong()
-                        .color(GREEN),
-                    );
-                }
-                ui.add_space(6.0);
-                let starting_text = build
-                    .starting_items
-                    .iter()
-                    .map(|&id| items::item_name(id))
-                    .collect::<Vec<_>>()
-                    .join("  ·  ");
-                ui.label(
-                    RichText::new(format!("STARTING  {starting_text}"))
-                        .size(9.5)
-                        .color(SECONDARY),
-                );
-                // Leave room under the list for the skill order and sync button.
-                let list_height = (bottom_limit - ui.cursor().top() - 64.0).clamp(60.0, 168.0);
-                ScrollArea::vertical()
-                    .id_salt("overlay-live-build-items")
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("CORE BUILD").size(9.0).strong().color(GOLD));
-                        for (idx, &id) in build.core_items.iter().enumerate() {
-                            ui.label(
-                                RichText::new(format!("{}. {}", idx + 1, items::item_name(id)))
-                                    .size(10.0)
-                                    .color(TEXT),
-                            );
-                        }
-                        ui.add_space(5.0);
-                        ui.label(RichText::new("SITUATIONAL").size(9.0).strong().color(GOLD));
-                        for &id in &build.situational_items {
-                            ui.label(
-                                RichText::new(items::item_name(id))
-                                    .size(9.5)
-                                    .color(SECONDARY),
-                            );
-                        }
-                    });
-                ui.label(
-                    RichText::new(format!("SKILL ORDER  {}", build.skill_priority))
-                        .size(9.5)
-                        .color(CYAN),
-                );
-                if overlay_button(ui, "SYNC BUILD TO LEAGUE SHOP", false, CYAN).clicked() {
-                    export = true;
-                }
-                if LIVE_COACH_ENABLED && state.effective_live_coaching_enabled() {
-                    ui.label(RichText::new(&build.tip).size(9.0).color(MUTED));
-                }
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    close = close_button(ui).clicked();
+                });
             });
+            ui.add_space(4.0);
+            if let Some(&target_item) = build.core_items.get(1).or(build.core_items.first()) {
+                ui.horizontal(|ui| {
+                    ui.label(caption("NEXT CORE"));
+                    ui.label(styled(items::item_name(target_item), SIZE_BODY, TEXT));
+                    ui.label(styled(
+                        format!("{current_gold}g held"),
+                        SIZE_SMALL,
+                        TEXT_DIM,
+                    ));
+                });
+            }
+            let starting_text = build
+                .starting_items
+                .iter()
+                .map(|&id| items::item_name(id))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ui.horizontal_wrapped(|ui| {
+                ui.label(caption("STARTING"));
+                ui.label(styled(starting_text, SIZE_SMALL, TEXT_DIM));
+            });
+            // Leave room under the list for the skill order and sync button.
+            let list_height = (bottom_limit - ui.cursor().top() - 70.0).clamp(60.0, 168.0);
+            ScrollArea::vertical()
+                .id_salt("overlay-live-build-items")
+                .max_height(list_height)
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    ui.label(caption("CORE BUILD"));
+                    for (idx, &id) in build.core_items.iter().enumerate() {
+                        ui.label(styled(
+                            format!("{}. {}", idx + 1, items::item_name(id)),
+                            SIZE_BODY,
+                            TEXT,
+                        ));
+                    }
+                    ui.add_space(6.0);
+                    ui.label(caption("SITUATIONAL"));
+                    for &id in &build.situational_items {
+                        ui.label(styled(items::item_name(id), SIZE_BODY, TEXT_DIM));
+                    }
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(caption("SKILL ORDER"));
+                ui.label(styled(&build.skill_priority, SIZE_BODY, TEXT));
+            });
+            ui.add_space(2.0);
+            if hud_button(ui, "Sync build to League shop", false).clicked() {
+                export = true;
+            }
+            if LIVE_COACH_ENABLED && state.effective_live_coaching_enabled() {
+                ui.label(styled(&build.tip, SIZE_SMALL, LABEL));
+            }
+        });
     });
     interactive_rects_out.push(resp.response.rect);
     remember_drag(
@@ -2347,7 +2265,7 @@ fn render_timers_drawer(
 ) {
     let now = state.clock_secs as f64;
     let id = Id::unique("riftcore-overlay-timers");
-    let size = measured_size(ctx, id, Vec2::new(414.0, 260.0));
+    let size = measured_size(ctx, id, Vec2::new(354.0, 260.0));
     let (pos, bottom_limit) = drawer_place(state, "timers", area, slot, size);
     let mut copy_callout = false;
     let mut close = false;
@@ -2355,108 +2273,68 @@ fn render_timers_drawer(
         .current_pos(pos)
         .movable(state.settings.hud_edit_layout);
     let resp = show_settled(ctx, id, area_builder, |ui| {
-        Frame::new()
-            .fill(panel_fill(state.settings.opacity, 246))
-            .stroke(Stroke::new(1.0, GOLD))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(11))
-            .show(ui, |ui| {
-                ui.set_width(390.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("LIVE TIMERS").size(9.0).strong().color(GOLD));
-                        ui.label(
-                            RichText::new("Manual camp timers & SR objectives")
-                                .size(9.0)
-                                .color(MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = overlay_button(ui, "×", false, RED).clicked();
-                        if overlay_button(ui, "COPY CALL-OUT", false, CYAN).clicked() {
-                            copy_callout = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if state.settings.hud_manual_camp_timers
-                        && overlay_button(
-                            ui,
-                            "CAMPS",
-                            state.timer_tab == OverlayTimerTab::Camps,
-                            GOLD,
-                        )
-                        .clicked()
-                    {
-                        state.timer_tab = OverlayTimerTab::Camps;
-                    }
-                    if state.settings.hud_objective_timers
-                        && overlay_button(
-                            ui,
-                            "OBJECTIVES",
-                            state.timer_tab == OverlayTimerTab::Objectives,
-                            GOLD,
-                        )
-                        .clicked()
-                    {
-                        state.timer_tab = OverlayTimerTab::Objectives;
+        panel_frame(state.settings.opacity).show(ui, |ui| {
+            ui.set_width(330.0);
+            ui.horizontal(|ui| {
+                ui.label(caption("TIMERS"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = close_button(ui).clicked();
+                    if hud_button(ui, "Copy call-out", false).clicked() {
+                        copy_callout = true;
                     }
                 });
-                ui.separator();
-                // The list scrolls inside what is left of the drawer's slot.
-                let max_height = (bottom_limit - ui.cursor().top() - 12.0).clamp(80.0, 360.0);
-                ScrollArea::vertical()
-                    .id_salt("riftcore-overlay-timer-list")
-                    .max_height(max_height)
-                    .show(ui, |ui| match state.timer_tab {
-                        OverlayTimerTab::Camps if state.settings.hud_manual_camp_timers => {
-                            render_manual_camp_timers(ui, &mut state.manual_timers, now);
-                        }
-                        OverlayTimerTab::Objectives if state.settings.hud_objective_timers => {
-                            if let Some(live) = state.live_game.as_ref() {
-                                let timers = live.objective_timers_at(now);
-                                if timers.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "Objective timers activate on Summoner's Rift.",
-                                        )
-                                        .size(10.0)
-                                        .color(SECONDARY),
-                                    );
-                                } else {
-                                    for timer in timers {
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                [120.0, 26.0],
-                                                egui::Label::new(
-                                                    RichText::new(&timer.label)
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(GOLD),
-                                                ),
-                                            );
-                                            ui.label(
-                                                RichText::new(timer.formatted_remaining())
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(if timer.ready { GREEN } else { TEXT }),
-                                            );
-                                        });
-                                    }
-                                }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if state.settings.hud_manual_camp_timers
+                    && hud_button(ui, "Camps", state.timer_tab == OverlayTimerTab::Camps).clicked()
+                {
+                    state.timer_tab = OverlayTimerTab::Camps;
+                }
+                if state.settings.hud_objective_timers
+                    && hud_button(
+                        ui,
+                        "Objectives",
+                        state.timer_tab == OverlayTimerTab::Objectives,
+                    )
+                    .clicked()
+                {
+                    state.timer_tab = OverlayTimerTab::Objectives;
+                }
+            });
+            ui.separator();
+            // The list scrolls inside what is left of the drawer's slot.
+            let max_height = (bottom_limit - ui.cursor().top() - 12.0).clamp(80.0, 360.0);
+            ScrollArea::vertical()
+                .id_salt("riftcore-overlay-timer-list")
+                .max_height(max_height)
+                .show(ui, |ui| match state.timer_tab {
+                    OverlayTimerTab::Camps if state.settings.hud_manual_camp_timers => {
+                        render_manual_camp_timers(ui, &mut state.manual_timers, now);
+                    }
+                    OverlayTimerTab::Objectives if state.settings.hud_objective_timers => {
+                        if let Some(live) = state.live_game.as_ref() {
+                            let timers = live.objective_timers_at(now);
+                            if timers.is_empty() {
+                                ui.label(styled(
+                                    "Objective timers activate on Summoner's Rift.",
+                                    SIZE_BODY,
+                                    TEXT_DIM,
+                                ));
+                            } else {
+                                objective_rows(ui, &timers, 1.1);
                             }
                         }
-                        _ => {
-                            ui.label(
-                                RichText::new("Enable a timer section in Settings → Overlay.")
-                                    .size(10.0)
-                                    .color(SECONDARY),
-                            );
-                        }
-                    });
-            });
+                    }
+                    _ => {
+                        ui.label(styled(
+                            "Turn on camp or objective timers in the Overlay settings.",
+                            SIZE_BODY,
+                            TEXT_DIM,
+                        ));
+                    }
+                });
+        });
     });
     interactive_rects_out.push(resp.response.rect);
     remember_drag(
@@ -2507,36 +2385,25 @@ fn render_timers_drawer(
 }
 
 fn render_manual_camp_timers(ui: &mut egui::Ui, timers: &mut HashMap<String, f64>, now: f64) {
-    ui.label(
-        RichText::new("Click a camp when cleared to start its manual respawn timer.")
-            .size(9.5)
-            .color(SECONDARY),
-    );
-    ui.add_space(5.0);
     for (camp, duration, key, remaining) in manual_camp_rows(timers, now) {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [115.0, 28.0],
-                egui::Label::new(RichText::new(camp).size(9.5).strong().color(TEXT)),
+        row(ui, 24.0, 8.0, |ui| {
+            let running = remaining > 0;
+            cell(
+                ui,
+                120.0,
+                styled(camp, SIZE_BODY, if running { TEXT } else { TEXT_DIM }),
             );
-            let label = if remaining > 0 {
-                format!("RESPAWNS  {}  ·  RESET", format_clock(remaining))
+            // A respawning camp reads in white; an idle one offers to start its timer.
+            let label = if running {
+                RichText::new(format!("Respawns {} · Reset", format_clock(remaining))).color(TEXT)
             } else {
-                format!("START  {}", format_clock(duration))
+                RichText::new(format!("Start {}", format_clock(duration)))
             };
             if ui
-                .add_sized(
-                    [235.0, 28.0],
-                    egui::Button::new(
-                        RichText::new(label)
-                            .size(9.5)
-                            .strong()
-                            .color(if remaining > 0 { RED } else { GREEN }),
-                    ),
-                )
+                .add_sized([190.0, 24.0], egui::Button::new(label.size(SIZE_BODY)))
                 .clicked()
             {
-                if remaining > 0 {
+                if running {
                     timers.remove(&key);
                 } else {
                     timers.insert(key, now + duration as f64);

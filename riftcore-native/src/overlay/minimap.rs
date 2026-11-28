@@ -5,13 +5,8 @@
 
 use crate::domain::live_game::{LiveGameState, ObjectiveKind};
 use crate::overlay::host::OverlayPanelSettings;
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, Stroke, Vec2};
-
-const BG: Color32 = Color32::from_rgb(5, 9, 17);
-const CYAN: Color32 = Color32::from_rgb(66, 229, 232);
-const GOLD: Color32 = Color32::from_rgb(255, 197, 103);
-const GREEN: Color32 = Color32::from_rgb(92, 224, 149);
-const TEXT: Color32 = Color32::from_rgb(239, 247, 255);
+use crate::overlay::panels::palette::{tint, ACCENT, PANEL, TEXT, TEXT_DIM};
+use eframe::egui::{self, FontId, Pos2, Rect, Stroke, Vec2};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteStepPin {
@@ -414,70 +409,74 @@ pub fn render_minimap_guide_pins(
         .with_clip_rect(model.square());
     let scale = model.pin_scale();
     let font = |size: f32| FontId::proportional((size * scale).max(6.5));
+    // Calm pins in the HUD palette: dark glass discs with a soft outline; the accent marks
+    // the route step in progress and objectives that are up.
+    let glass = tint(PANEL, 225);
+    let outline = tint(TEXT, 140);
 
     let route_radius = model.route_pin_radius();
     for pin in &model.route_pins {
         let center = model.map_point(pin.x_pct, pin.y_pct);
-        let fill = if pin.active {
-            CYAN
+        if pin.active {
+            painter.circle_filled(center, route_radius, ACCENT);
         } else {
-            Color32::from_rgba_unmultiplied(7, 16, 27, 228)
-        };
-        painter.circle_filled(center, route_radius, fill);
-        painter.circle_stroke(
-            center,
-            route_radius,
-            Stroke::new(1.3, if pin.active { TEXT } else { CYAN }),
-        );
+            painter.circle_filled(center, route_radius, glass);
+            painter.circle_stroke(center, route_radius, Stroke::new(1.0, outline));
+        }
         painter.text(
             center,
             egui::Align2::CENTER_CENTER,
             format!("{}{}", pin.step, pin.short_label),
             font(7.5),
-            if pin.active { BG } else { TEXT },
+            if pin.active { PANEL } else { TEXT },
         );
     }
 
     let ward_radius = model.ward_pin_radius();
     for pin in &model.ward_pins {
         let center = model.map_point(pin.x_pct, pin.y_pct);
-        painter.circle_filled(center, ward_radius, Color32::from_rgb(8, 85, 62));
-        painter.circle_stroke(center, ward_radius, Stroke::new(1.0, GREEN));
+        painter.circle_filled(center, ward_radius, glass);
+        painter.circle_stroke(center, ward_radius, Stroke::new(1.0, tint(TEXT_DIM, 150)));
         painter.text(
             center,
             egui::Align2::CENTER_CENTER,
             pin.short_label,
             font(8.0),
-            TEXT,
+            TEXT_DIM,
         );
     }
 
+    // Objectives that are up now (READY) are drawn in the accent.
+    let ready: Vec<ObjectiveKind> = if model.objective_pins.is_empty() {
+        Vec::new()
+    } else {
+        live.objective_timers_at(game_time as f64)
+            .into_iter()
+            .filter(|timer| timer.ready || timer.remaining_secs == 0)
+            .map(|timer| timer.kind)
+            .collect()
+    };
     for pin in &model.objective_pins {
         let center = model.map_point(pin.x_pct, pin.y_pct);
+        let color = if ready.contains(&pin.kind) {
+            ACCENT
+        } else {
+            TEXT
+        };
         painter.circle_stroke(
             center,
             model.objective_ring_radius(),
-            Stroke::new(1.6, GOLD),
+            Stroke::new(1.5, tint(color, 210)),
         );
-        painter.circle_filled(center, 2.5 * scale, GOLD);
+        painter.circle_filled(center, 2.5 * scale, color);
         let marker = model.objective_label_rect(center);
-        painter.rect_filled(
-            marker,
-            egui::CornerRadius::same(7),
-            Color32::from_rgba_unmultiplied(6, 13, 24, 235),
-        );
-        painter.rect_stroke(
-            marker,
-            egui::CornerRadius::same(7),
-            Stroke::new(1.0, GOLD),
-            egui::StrokeKind::Inside,
-        );
+        painter.rect_filled(marker, egui::CornerRadius::same(7), glass);
         painter.text(
             marker.center(),
             egui::Align2::CENTER_CENTER,
             format!("{} {}", pin.short_label, pin.timer_text),
             font(8.0),
-            TEXT,
+            color,
         );
     }
 }
