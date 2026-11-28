@@ -1,0 +1,95 @@
+name: Release
+
+# Builds RiftCore on Windows the way build_all.bat does on a PC, runs the tests, and publishes
+# the GitHub release the in-app updater downloads (RiftCore.exe), plus the installer and the
+# portable ZIP, with the same name and notes as scripts/publish_release.ps1. Run it from the
+# Actions tab once the version in riftcore-native/Cargo.toml and build_all.bat, and
+# installer/UPDATE_NOTES.txt, are updated.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release after a successful test run and build
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}\cargo-target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read and check the version
+        id: version
+        shell: pwsh
+        run: |
+          $toml = Get-Content riftcore-native/Cargo.toml -Raw
+          if ($toml -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') { throw "No version in riftcore-native/Cargo.toml" }
+          $version = $Matches[1]
+          if ((Get-Content build_all.bat -Raw) -notmatch "APP_VERSION=$([regex]::Escape($version))`"") { throw "build_all.bat APP_VERSION does not match Cargo.toml ($version)" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "Releasing v$version"
+
+      - name: Stop if this version is already released
+        if: inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.version.outputs.version }}" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release v${{ steps.version.outputs.version }} already exists" }
+          exit 0
+
+      - name: Test on Windows
+        working-directory: riftcore-native
+        run: cargo test --lib --locked
+
+      - name: Make NSIS available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsis = Join-Path ${env:ProgramFiles(x86)} "NSIS"
+            if (-not (Test-Path (Join-Path $nsis "makensis.exe"))) { choco install nsis -y --no-progress }
+            $nsis >> $env:GITHUB_PATH
+          }
+
+      - name: Build app, installer and portable ZIP (build_all.bat)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          call build_all.bat
+
+      - name: Smoke test (the app starts and keeps running)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath "RiftCore_Rust_Portable\RiftCore.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($app.HasExited) { throw "RiftCore exited $($app.ExitCode) within 20 s (a runner without a GPU can cause this)" }
+          Stop-Process -Id $app.Id -Force
+          "RiftCore started and was still running after 20 s"
+
+      - name: Publish the GitHub release
+        if: inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          Copy-Item "installer_output\RiftCore-$v.exe" "installer_output\RiftCore.exe"
+          gh release create "v$v" --repo "$env:GITHUB_REPOSITORY" --target "$env:GITHUB_SHA" `
+            --title "RiftCore Companion v$v" --notes-file installer/UPDATE_NOTES.txt `
+            "installer_output\RiftCore-Setup-$v.exe" "installer_output\RiftCore-Portable-$v.zip" "installer_output\RiftCore.exe"
+
+      - name: Keep the build files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: riftcore-${{ steps.version.outputs.version }}
+          path: installer_output/
+          if-no-files-found: ignore

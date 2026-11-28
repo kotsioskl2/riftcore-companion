@@ -370,6 +370,18 @@ mod tests {
         );
     }
 
+    /// Runs the real registry reads on Windows (the release workflow's test run): the FFI must
+    /// not crash, and whatever it reports must be a League entry with the flag set.
+    #[cfg(windows)]
+    #[test]
+    fn registry_reads_work_on_windows() {
+        let blockers = detect();
+        for entry in &blockers.league_entries {
+            assert!(is_league_game_exe(&entry.exe_path), "{entry:?}");
+            assert!(has_fso_disabled(&entry.flags), "{entry:?}");
+        }
+    }
+
     #[test]
     fn only_current_user_entries_are_fixable() {
         let entry = |scope| CompatEntry {
