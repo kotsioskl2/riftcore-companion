@@ -2673,13 +2673,62 @@ impl RiftCoreApp {
                 ui.add_space(4.0);
             }
             if fullscreen {
-                ui.label(
-                    RichText::new(
-                        "League is set to Fullscreen; the HUD draws over it. If it stays hidden on your PC, Borderless always works.",
-                    )
-                    .size(10.5)
-                    .color(SECONDARY),
-                );
+                let blockers = &self.snapshot.fullscreen_blockers;
+                if blockers.any() {
+                    // Windows runs League's Fullscreen in exclusive mode: no overlay can show.
+                    ui.label(
+                        RichText::new(
+                            "The HUD can't show over Fullscreen on this PC: Windows' fullscreen optimizations are turned off, so League's Fullscreen is exclusive and Windows hides every overlay.",
+                        )
+                        .size(11.0)
+                        .strong()
+                        .color(GOLD),
+                    );
+                    let all_users = blockers.league_entries.iter().any(|entry| {
+                        entry.scope == riftcore_native::platform::fullscreen::CompatScope::AllUsers
+                    });
+                    if blockers.fixable()
+                        && action_button(ui, "TURN FULLSCREEN OPTIMIZATIONS BACK ON", false, CYAN)
+                            .clicked()
+                    {
+                        let _ = self
+                            .commands
+                            .send(CoreCommand::EnableFullscreenOptimizations);
+                    }
+                    if all_users {
+                        ui.label(
+                            RichText::new(
+                                "It is also set for all users: right-click League of Legends.exe (in League's Game folder) > Properties > Compatibility > Change settings for all users, then untick \"Disable fullscreen optimizations\". This needs administrator rights.",
+                            )
+                            .size(10.5)
+                            .color(SECONDARY),
+                        );
+                    }
+                    if blockers.disabled_for_all_games {
+                        ui.label(
+                            RichText::new(
+                                "A Windows tweak turned fullscreen optimizations off for every game (GameDVR_FSEBehaviorMode = 2 under HKEY_CURRENT_USER\\System\\GameConfigStore). Undo that tweak to use the HUD over Fullscreen.",
+                            )
+                            .size(10.5)
+                            .color(SECONDARY),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Or play in Borderless: at your monitor's resolution it looks the same as Fullscreen, and the HUD always shows.",
+                        )
+                        .size(10.5)
+                        .color(SECONDARY),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "League is set to Fullscreen; the HUD draws over it while Windows' fullscreen optimizations are on (the default). If it stays hidden on your PC, Borderless looks the same at your monitor's resolution and always works.",
+                        )
+                        .size(10.5)
+                        .color(SECONDARY),
+                    );
+                }
                 if action_button(ui, "SWITCH LEAGUE TO BORDERLESS", false, CYAN).clicked() {
                     let _ = self.commands.send(CoreCommand::SetLeagueWindowMode(2));
                 }

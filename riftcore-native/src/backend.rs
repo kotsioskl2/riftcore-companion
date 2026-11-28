@@ -138,6 +138,9 @@ pub struct CoreSnapshot {
     pub notice: Option<String>,
     /// `[General] WindowMode` from League's game.cfg (0 = exclusive Fullscreen).
     pub league_window_mode: Option<u8>,
+    /// Windows settings that hide the HUD over League's Fullscreen (checked while League is
+    /// set to Fullscreen).
+    pub fullscreen_blockers: riftcore_native::platform::fullscreen::FullscreenBlockers,
     pub last_updated: Option<Instant>,
 }
 
@@ -164,6 +167,8 @@ pub enum CoreCommand {
     InstallUpdate,
     LaunchLeague,
     SetLeagueWindowMode(u8),
+    /// Turns Windows' fullscreen optimizations back on for League (current user's setting).
+    EnableFullscreenOptimizations,
     SetAutoBorderless(bool),
     Refresh,
 }
@@ -354,6 +359,20 @@ pub fn start_core(ctx: eframe::egui::Context) -> (Receiver<CoreSnapshot>, Sender
                             }
                             snapshot.notice = Some(result.unwrap_or_else(|error| error));
                         }
+                        CoreCommand::EnableFullscreenOptimizations => {
+                            use riftcore_native::platform::fullscreen;
+                            let blockers = fullscreen::detect();
+                            snapshot.notice = Some(
+                                match fullscreen::enable_league_optimizations(&blockers) {
+                                    Ok(0) => "Nothing to change for your Windows user".to_string(),
+                                    Ok(_) => "Fullscreen optimizations are back on for League. \
+                                              They apply from your next match."
+                                        .to_string(),
+                                    Err(error) => format!("Could not change the setting: {error}"),
+                                },
+                            );
+                            snapshot.fullscreen_blockers = fullscreen::detect();
+                        }
                     }
                 }
 
@@ -365,6 +384,11 @@ pub fn start_core(ctx: eframe::egui::Context) -> (Receiver<CoreSnapshot>, Sender
                     snapshot.league_window_mode = find_league_game_cfg(credentials.as_ref())
                         .and_then(|path| std::fs::read_to_string(path).ok())
                         .and_then(|cfg| read_window_mode_in_cfg(&cfg));
+                    snapshot.fullscreen_blockers = if snapshot.league_window_mode == Some(0) {
+                        riftcore_native::platform::fullscreen::detect()
+                    } else {
+                        Default::default()
+                    };
                     // League rewrites game.cfg while the game runs, so only fix it while closed.
                     if auto_borderless
                         && !auto_borderless_failed

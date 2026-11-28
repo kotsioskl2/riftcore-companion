@@ -24,6 +24,12 @@
   - TOP BAR, MINIMAP PILL and TACTICAL CARD now show every overlay, not only their one
     panel. The style only changes the main stats panel.
 
+* Fullscreen:
+  - If Windows' fullscreen optimizations are turned off for League (the "Disable fullscreen
+    optimizations" box, or a system-wide FPS tweak), Fullscreen is exclusive and Windows
+    hides every overlay. The HUD page now spots this and can turn them back on for League
+    with one click; Borderless stays the fallback.
+
 * Augment cards:
   - The Mayhem & Arena augment cards only appear in ARAM Mayhem and Arena, never on
     Summoner's Rift.
