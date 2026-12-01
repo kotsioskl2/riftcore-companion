@@ -742,6 +742,8 @@ pub fn render_hud_settings(ctx: &mut PageContext<'_>, ui: &mut egui::Ui) {
                         s.hud_minimap_nudge_x = 0.0;
                         s.hud_minimap_nudge_y = 0.0;
                         s.hud_minimap_zoom = 1.0;
+                        s.hud_minimap_scale =
+                            crate::config::settings::AppSettings::default().hud_minimap_scale;
                         s.hud_positions.clear();
                         changed = true;
                     }

@@ -305,11 +305,17 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Points per stored nudge unit: the x/y nudge is kept in 1080p pixels and grows with the game
+/// height, like League's HUD, so a calibration survives resolution and Windows scaling changes.
+fn nudge_unit(screen: Rect) -> f32 {
+    screen.height().max(1.0) / 1080.0
+}
+
 /// League's minimap square inside the HUD `screen` (the HUD window covering the game, in points):
 /// bottom-right, or bottom-left when flipped. Sized from the screen height, it lines up at any
-/// resolution and Windows scaling; map scale and the x/y nudge (points) apply, and the result
-/// always stays on screen. "Dock size" (`hud_minimap_zoom`) sizes only the objectives dock, so
-/// it never pulls the pins off League's minimap.
+/// resolution and Windows scaling; map scale and the x/y nudge (1080p pixels) apply, and the
+/// result always stays on screen. "Dock size" (`hud_minimap_zoom`) sizes only the objectives
+/// dock, so it never pulls the pins off League's minimap.
 pub fn minimap_square(screen: Rect, settings: &OverlayPanelSettings) -> Rect {
     let height = screen.height().max(1.0);
     let max_size = (height * 0.5).min(screen.width()).max(1.0);
@@ -325,7 +331,7 @@ pub fn minimap_square(screen: Rect, settings: &OverlayPanelSettings) -> Rect {
     let nudge = Vec2::new(
         finite_or(settings.hud_minimap_nudge_x, 0.0),
         finite_or(settings.hud_minimap_nudge_y, 0.0),
-    );
+    ) * nudge_unit(screen);
     let square = Rect::from_min_size(
         Pos2::new(left, screen.bottom() - margin - size) + nudge,
         Vec2::splat(size),
@@ -344,6 +350,9 @@ pub fn league_minimap_frame(screen: Rect, square: Rect) -> Rect {
 /// The first step of the opening clear while the camps have not spawned yet:
 /// `(1, first camp, seconds until the camps spawn at 1:30, false)`. `None` from 1:30 on: the
 /// route is a plan, and the HUD can't see which camp the jungler is on.
+///
+/// The last field (whether a step is in progress) is always `false`: the route is a plan of
+/// camp order only, without invented clear times. It stays for the public signature.
 pub fn jungle_route_status(
     game_time: u64,
     start_buff: &str,
@@ -698,6 +707,20 @@ pub fn minimap_calibration_rect(square: Rect, flipped: bool) -> Rect {
     square.union(resize_handle(square, flipped))
 }
 
+/// Top-left corner of a minimap square of `side` points before any nudge: League's default
+/// place, bottom-right (bottom-left when flipped), clear of the screen edges by the margin.
+fn unpinned_corner(screen: Rect, side: f32, flipped: bool) -> Pos2 {
+    let margin = screen.height().max(1.0) * MINIMAP_MARGIN_PER_HEIGHT;
+    Pos2::new(
+        if flipped {
+            screen.left() + margin
+        } else {
+            screen.right() - margin - side
+        },
+        screen.bottom() - margin - side,
+    )
+}
+
 /// Move or resize in progress: the offset and side being set, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CalibrationDrag {
@@ -736,12 +759,11 @@ pub(crate) fn calibrate_minimap(
 
     let started = body.drag_started() || handle.drag_started();
     let mut drag = ui.ctx().data(|d| d.get_temp::<CalibrationDrag>(id));
+    let unit = nudge_unit(screen);
     if started || (drag.is_none() && (body.dragged() || handle.dragged())) {
         drag = Some(CalibrationDrag {
-            nudge: Vec2::new(
-                finite_or(settings.hud_minimap_nudge_x, 0.0),
-                finite_or(settings.hud_minimap_nudge_y, 0.0),
-            ),
+            // Start from where the square is shown (it may sit against the screen edge).
+            nudge: square.min - unpinned_corner(screen, square.width(), flipped),
             side: square.width(),
         });
     }
@@ -756,13 +778,18 @@ pub(crate) fn calibrate_minimap(
     drag.side = drag
         .side
         .clamp(base * 0.5, (base * 1.5).min(height * 0.5).max(base * 0.5));
-    drag.nudge = drag
-        .nudge
-        .clamp(Vec2::splat(-NUDGE_LIMIT), Vec2::splat(NUDGE_LIMIT));
+    // Only offsets that keep the square on screen, so what is saved is what is shown.
+    let corner = unpinned_corner(screen, drag.side, flipped);
+    let low = screen.min - corner;
+    let high = (screen.max - Vec2::splat(drag.side) - corner).max(low);
+    drag.nudge = drag.nudge.clamp(low, high).clamp(
+        Vec2::splat(-NUDGE_LIMIT * unit),
+        Vec2::splat(NUDGE_LIMIT * unit),
+    );
     let calibration = MinimapCalibration {
         scale: minimap_scale_for_size(drag.side, height),
-        nudge_x: drag.nudge.x.round(),
-        nudge_y: drag.nudge.y.round(),
+        nudge_x: (drag.nudge.x / unit).round(),
+        nudge_y: (drag.nudge.y / unit).round(),
     };
     calibration.apply(settings);
     if body.dragged() || handle.dragged() {
@@ -1191,7 +1218,9 @@ mod tests {
             let mut nudged = settings.clone();
             moved.apply(&mut nudged);
             let square = minimap_square(SCREEN, &nudged);
-            assert!((square.min - base.min - Vec2::new(-11.0, 5.0)).length() < 0.01);
+            // Nudges are 1080p pixels: on this 1079-point canvas, 0.999 points each.
+            let unit = SCREEN.height() / 1080.0;
+            assert!((square.min - base.min - Vec2::new(-11.0, 5.0) * unit).length() < 0.01);
             assert!(minimap_calibration_rect(square, flip).contains_rect(square));
         }
         // The scale setting stays in the slider's range whatever the size.
@@ -1249,7 +1278,8 @@ mod tests {
         assert_eq!(saved.len(), 1, "{saved:?}");
         assert_eq!((saved[0].nudge_x, saved[0].nudge_y), (-30.0, -8.0));
         let moved = minimap_square(SCREEN, &settings);
-        assert!((moved.min - base.min - Vec2::new(-30.0, -8.0)).length() < 0.01);
+        let unit = SCREEN.height() / 1080.0;
+        assert!((moved.min - base.min - Vec2::new(-30.0, -8.0) * unit).length() < 0.01);
         assert!((moved.width() - base.width()).abs() < 0.01);
     }
 
@@ -1283,7 +1313,8 @@ mod tests {
             s.hud_minimap_nudge_x = -40.0;
             s.hud_minimap_nudge_y = -25.0;
         });
-        assert!((nudged.min - base.min - Vec2::new(-40.0, -25.0)).length() < 0.01);
+        let unit = screen.height() / 1080.0;
+        assert!((nudged.min - base.min - Vec2::new(-40.0, -25.0) * unit).length() < 0.01);
         // Nudges past the edge (or garbage values) never push the square off screen.
         for settings in [
             OverlayPanelSettings {
@@ -1303,5 +1334,112 @@ mod tests {
             assert!(screen.contains_rect(square), "{square:?}");
             assert!(square.width() > 100.0, "{square:?}");
         }
+    }
+
+    /// Drags with the primary button from `from` to `to` over a few frames; returns what
+    /// `calibrate_minimap` asked to save.
+    fn drag_minimap(
+        ctx: &egui::Context,
+        screen: Rect,
+        settings: &mut OverlayPanelSettings,
+        from: Pos2,
+        to: Pos2,
+    ) -> Vec<MinimapCalibration> {
+        let mut saved = Vec::new();
+        let mut frames = vec![
+            vec![egui::Event::PointerMoved(from)],
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+        ];
+        for i in 1..=4 {
+            frames.push(vec![egui::Event::PointerMoved(
+                from + (to - from) * (i as f32 / 4.0),
+            )]);
+        }
+        frames.push(vec![egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        frames.push(vec![]);
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if let Some(calibration) = calibrate_minimap(ui, screen, settings) {
+                    saved.push(calibration);
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+        saved
+    }
+
+    #[test]
+    fn outline_follows_the_pointer_after_a_drag_into_the_screen_edge() {
+        let ctx = egui::Context::default();
+        let mut settings = OverlayPanelSettings {
+            hud_edit_layout: true,
+            ..OverlayPanelSettings::default()
+        };
+        let base = minimap_square(SCREEN, &settings);
+        // 60 pt right: the square stops at the screen edge, and the saved offset says so.
+        drag_minimap(
+            &ctx,
+            SCREEN,
+            &mut settings,
+            base.center(),
+            base.center() + Vec2::new(60.0, 0.0),
+        );
+        let first = minimap_square(SCREEN, &settings);
+        assert!(SCREEN.contains_rect(first), "{first:?}");
+        // 30 pt back: the outline moves the full 30 pt.
+        drag_minimap(
+            &ctx,
+            SCREEN,
+            &mut settings,
+            first.center(),
+            first.center() - Vec2::new(30.0, 0.0),
+        );
+        let second = minimap_square(SCREEN, &settings);
+        assert!(
+            (second.min.x - (first.min.x - 30.0)).abs() < 0.75,
+            "moved {} for a 30 pt drag",
+            second.min.x - first.min.x
+        );
+    }
+
+    #[test]
+    fn calibrated_offset_survives_windows_scaling_and_resolution() {
+        // Calibrated at 1920x1080, 100 %: 20 px left, 10 px down.
+        let settings = OverlayPanelSettings {
+            hud_minimap_nudge_x: -20.0,
+            hud_minimap_nudge_y: 10.0,
+            ..OverlayPanelSettings::default()
+        };
+        let zero = OverlayPanelSettings::default();
+        // Offset of the square in physical pixels on a w x h game at `ppp`.
+        let offset = |w: f32, h: f32, ppp: f32| {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h) / ppp);
+            (minimap_square(screen, &settings).min - minimap_square(screen, &zero).min) * ppp
+        };
+        let at100 = offset(1920.0, 1080.0, 1.0);
+        assert!((at100 - Vec2::new(-20.0, 10.0)).length() < 0.5, "{at100:?}");
+        // League's minimap scales with the game height, not with Windows scaling.
+        let at150 = offset(1920.0, 1080.0, 1.5);
+        assert!((at150 - at100).length() < 0.5, "{at100:?} vs {at150:?}");
+        let at1440 = offset(2560.0, 1440.0, 1.0);
+        assert!(
+            (at1440 - at100 * (1440.0 / 1080.0)).length() < 0.5,
+            "{at1440:?}"
+        );
     }
 }

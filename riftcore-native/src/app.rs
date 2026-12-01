@@ -3239,6 +3239,8 @@ impl RiftCoreApp {
                             self.settings.hud_minimap_nudge_x = 0.0;
                             self.settings.hud_minimap_nudge_y = 0.0;
                             self.settings.hud_minimap_zoom = 1.0;
+                            self.settings.hud_minimap_scale =
+                                backend::AppSettings::default().hud_minimap_scale;
                             changed = true;
                         }
                     });

@@ -1414,9 +1414,9 @@ pub fn render_overlay_ui(
                             if scout_on {
                                 drawer_button(ui, "Scout", Drawer::Scout);
                             }
-                            if let Some((step, camp, remaining, active)) = jungle_status {
+                            if let Some((step, camp, remaining, _)) = jungle_status {
                                 ui.add_space(4.0);
-                                ui.label(jungle_step_text(step, camp, remaining, active));
+                                ui.label(jungle_step_text(step, camp, remaining));
                             }
                         });
                     });
@@ -1492,8 +1492,8 @@ const PILL_RADIUS: u8 = 16;
 /// Width of the champion names in the ally ult panel, in points.
 const ALLY_NAME_WIDTH: f32 = 80.0;
 
-/// Toolbar jungle-route step: "JG 1 Red Buff in 01:27" (the step in progress in the accent).
-fn jungle_step_text(step: usize, camp: &str, remaining: u64, active: bool) -> LayoutJob {
+/// Toolbar jungle-route step before the camps spawn: "JG 1 Red Buff in 1:27".
+fn jungle_step_text(step: usize, camp: &str, remaining: u64) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
         "JG",
@@ -1509,16 +1509,9 @@ fn jungle_step_text(step: usize, camp: &str, remaining: u64, active: bool) -> La
         TextFormat::simple(FontId::proportional(SIZE_SMALL), TEXT_DIM),
     );
     job.append(
-        &format!(
-            "{} {}",
-            if active { "now" } else { "in" },
-            format_clock(remaining)
-        ),
+        &format!("in {}", map_clock(remaining)),
         5.0,
-        TextFormat::simple(
-            FontId::proportional(SIZE_SMALL),
-            if active { ACCENT } else { TEXT },
-        ),
+        TextFormat::simple(FontId::proportional(SIZE_SMALL), TEXT),
     );
     job
 }
