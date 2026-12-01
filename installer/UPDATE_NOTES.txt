@@ -1,4 +1,29 @@
 --------------------------------------------------
+       RIFTCORE COMPANION - UPDATE v2.3.7
+--------------------------------------------------
+
+* Minimap timers:
+  - Timers sit right on the spot, like League's own: plain numbers on the dragon and baron
+    pits, the jungle camps and the inhibitors, with no letter bubbles or "READY" tags.
+  - New: inhibitor respawn timers, the first camp spawns (1:30, scuttles 3:30), and your
+    running camp timers from the Timers panel, shown on their camp.
+  - Line RiftCore up with your minimap once: in Edit overlay layout, drag the outline onto
+    League's minimap (drag its corner to resize) until the rings cover League's icons. It
+    stays lined up after resolution or Windows scaling changes.
+  - The objectives panel no longer covers League's minimap frame, and an objective that is
+    up shows "Up".
+  - Removed guesses: the jungle route keeps its camp order but no longer shows made-up clear
+    times, and the made-up ward spots are gone.
+
+* Fullscreen:
+  - No more false "turned off for every game" warning on PCs where nothing is wrong.
+  - When League's Fullscreen stays exclusive on your PC, the HUD page says so: no app's
+    window can show over exclusive Fullscreen, so use Borderless, which looks the same at
+    your monitor's resolution.
+  - On Windows 11, one click turns on "Optimizations for windowed games", which runs
+    Borderless games as fast as Fullscreen.
+
+--------------------------------------------------
        RIFTCORE COMPANION - UPDATE v2.3.6
 --------------------------------------------------
 
