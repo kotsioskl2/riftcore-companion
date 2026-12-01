@@ -8,8 +8,15 @@
 //! - the "Disable fullscreen optimizations" box in `League of Legends.exe` > Properties >
 //!   Compatibility, stored as an AppCompat layer flag in the registry (per user, or for all
 //!   users);
-//! - the system-wide `GameDVR_FSEBehaviorMode = 2` tweak (from "FPS boost" guides), which
-//!   turns them off for every game.
+//! - the system-wide `HKCU\System\GameConfigStore` tweak from "FPS boost" guides
+//!   (`GameDVR_HonorUserFSEBehaviorMode = 1` with `GameDVR_FSEBehavior` or
+//!   `GameDVR_FSEBehaviorMode` = 2), which turns them off for every game. Either value alone
+//!   is no sign: Windows ships various defaults for them.
+//!
+//! When Windows still runs League's Fullscreen exclusively, no window can show over it, only
+//! overlays injected into the game (which Vanguard blocks). Borderless then gives the HUD the
+//! same picture; on Windows 11, "Optimizations for windowed games" (`SwapEffectUpgradeEnable`)
+//! also gives Borderless games Fullscreen's fast presentation path.
 
 /// AppCompat layer flag behind the "Disable fullscreen optimizations" checkbox.
 pub const FSO_DISABLED_FLAG: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
@@ -87,6 +94,17 @@ pub fn without_fso_disabled(flags: &str) -> Option<String> {
     }
 }
 
+/// True when the `GameConfigStore` values turn fullscreen optimizations off for every game:
+/// the user's choice is honoured (`GameDVR_HonorUserFSEBehaviorMode = 1`) and that choice is
+/// "disabled" (`GameDVR_FSEBehavior` or `GameDVR_FSEBehaviorMode` = 2).
+pub fn fso_disabled_for_all_games(
+    behavior_mode: Option<u32>,
+    behavior: Option<u32>,
+    honor_user_mode: Option<u32>,
+) -> bool {
+    honor_user_mode == Some(1) && (behavior == Some(2) || behavior_mode == Some(2))
+}
+
 /// Reads the settings that turn League's Fullscreen into exclusive mode.
 pub fn detect() -> FullscreenBlockers {
     FullscreenBlockers {
@@ -94,8 +112,74 @@ pub fn detect() -> FullscreenBlockers {
             .into_iter()
             .filter(|entry| has_fso_disabled(&entry.flags))
             .collect(),
-        disabled_for_all_games: registry::fse_behavior_mode() == Some(2),
+        disabled_for_all_games: fso_disabled_for_all_games(
+            registry::game_config_dword("GameDVR_FSEBehaviorMode"),
+            registry::game_config_dword("GameDVR_FSEBehavior"),
+            registry::game_config_dword("GameDVR_HonorUserFSEBehaviorMode"),
+        ),
     }
+}
+
+/// Windows 11's "Optimizations for windowed games" (Settings > System > Display > Graphics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowedGameOptimizations {
+    /// Windows 11 or later, where the setting exists.
+    pub supported: bool,
+    /// Turned on explicitly (`SwapEffectUpgradeEnable=1`).
+    pub enabled: bool,
+}
+
+/// `DirectXUserGlobalSettings` key for "Optimizations for windowed games".
+const SWAP_EFFECT_UPGRADE: &str = "SwapEffectUpgradeEnable";
+
+/// True when a `DirectXUserGlobalSettings` string (`Key=Value;Key=Value;`) turns the
+/// windowed-game optimizations on.
+pub fn swap_effect_upgrade_enabled(settings: &str) -> bool {
+    settings.split(';').any(|pair| {
+        pair.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case(SWAP_EFFECT_UPGRADE) && value.trim() == "1"
+        })
+    })
+}
+
+/// `settings` with the windowed-game optimizations turned on, other entries kept.
+pub fn with_swap_effect_upgrade(settings: &str) -> String {
+    let mut out: Vec<String> = settings
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            pair.split_once('=')
+                .is_none_or(|(key, _)| !key.trim().eq_ignore_ascii_case(SWAP_EFFECT_UPGRADE))
+        })
+        .map(str::to_owned)
+        .collect();
+    out.push(format!("{SWAP_EFFECT_UPGRADE}=1"));
+    out.iter().map(|pair| format!("{pair};")).collect()
+}
+
+/// True for a Windows 11 (or later) `CurrentBuildNumber`.
+pub fn is_windows_11_build(build: &str) -> bool {
+    build
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|build| build >= 22_000)
+}
+
+/// Reads whether Borderless games get Fullscreen's presentation path on this PC.
+pub fn windowed_game_optimizations() -> WindowedGameOptimizations {
+    WindowedGameOptimizations {
+        supported: registry::windows_build().is_some_and(|build| is_windows_11_build(&build)),
+        enabled: registry::directx_user_settings()
+            .is_some_and(|settings| swap_effect_upgrade_enabled(&settings)),
+    }
+}
+
+/// Turns on Windows 11's "Optimizations for windowed games" for the current user. Applies to
+/// games started afterwards.
+pub fn enable_windowed_game_optimizations() -> Result<(), String> {
+    let current = registry::directx_user_settings().unwrap_or_default();
+    registry::set_directx_user_settings(&with_swap_effect_upgrade(&current))
 }
 
 /// Turns fullscreen optimizations back on for every League entry stored for the current user.
@@ -139,6 +223,9 @@ mod registry {
     const MAX_VALUE_NAME: usize = 16_384;
     const LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
     const GAME_CONFIG_STORE: &str = r"System\GameConfigStore";
+    const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    const GPU_PREFERENCES: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+    const DIRECTX_GLOBAL_SETTINGS: &str = "DirectXUserGlobalSettings";
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -176,6 +263,17 @@ mod registry {
             data_len: u32,
         ) -> i32;
         fn RegDeleteValueW(key: Hkey, name: *const u16) -> i32;
+        fn RegCreateKeyExW(
+            key: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            desired: u32,
+            security: *const c_void,
+            result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
         fn RegCloseKey(key: Hkey) -> i32;
     }
 
@@ -257,10 +355,10 @@ mod registry {
         entries
     }
 
-    /// `HKCU\System\GameConfigStore\GameDVR_FSEBehaviorMode`, when set.
-    pub fn fse_behavior_mode() -> Option<u32> {
+    /// A DWORD value under `HKCU\System\GameConfigStore`, when set.
+    pub fn game_config_dword(name: &str) -> Option<u32> {
         let key = open(HKEY_CURRENT_USER, GAME_CONFIG_STORE, KEY_QUERY_VALUE)?;
-        let name = wide("GameDVR_FSEBehaviorMode");
+        let name = wide(name);
         let mut value = 0u32;
         let mut len = std::mem::size_of::<u32>() as u32;
         let mut kind = 0u32;
@@ -276,6 +374,95 @@ mod registry {
             )
         };
         (status == ERROR_SUCCESS && kind == REG_DWORD).then_some(value)
+    }
+
+    /// A string (REG_SZ) value of an open key.
+    fn string_value(key: &Key, name: &str) -> Option<String> {
+        let name = wide(name);
+        let mut data = vec![0u8; 4096];
+        let mut len = data.len() as u32;
+        let mut kind = 0u32;
+        // SAFETY: `data` is valid for `len` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if status != ERROR_SUCCESS || kind != REG_SZ {
+            return None;
+        }
+        let units: Vec<u16> = data[..(len as usize).min(data.len())]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|unit| *unit != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Windows' `CurrentBuildNumber`, e.g. "22631".
+    pub fn windows_build() -> Option<String> {
+        let key = open(
+            HKEY_LOCAL_MACHINE,
+            CURRENT_VERSION,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+        )?;
+        string_value(&key, "CurrentBuildNumber")
+    }
+
+    /// The current user's `DirectXUserGlobalSettings`, when set.
+    pub fn directx_user_settings() -> Option<String> {
+        let key = open(HKEY_CURRENT_USER, GPU_PREFERENCES, KEY_QUERY_VALUE)?;
+        string_value(&key, DIRECTX_GLOBAL_SETTINGS)
+    }
+
+    /// Writes the current user's `DirectXUserGlobalSettings`, creating the key if needed.
+    pub fn set_directx_user_settings(settings: &str) -> Result<(), String> {
+        let path = wide(GPU_PREFERENCES);
+        let mut raw: Hkey = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated, the optional pointers are null and `raw` is a
+        // valid out-pointer.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER as Hkey,
+                path.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut raw,
+                std::ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "Could not open the graphics settings (error {status})"
+            ));
+        }
+        let key = Key(raw);
+        let name = wide(DIRECTX_GLOBAL_SETTINGS);
+        let data = wide(settings);
+        // SAFETY: `data` is a NUL-terminated UTF-16 string of `data.len()` units.
+        let status = unsafe {
+            RegSetValueExW(
+                key.0,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("Windows refused the change (error {status})"))
+        }
     }
 
     /// Writes `flags` for `exe_path` in the current user's settings, or deletes the value
@@ -321,8 +508,20 @@ mod registry {
         Vec::new()
     }
 
-    pub fn fse_behavior_mode() -> Option<u32> {
+    pub fn game_config_dword(_name: &str) -> Option<u32> {
         None
+    }
+
+    pub fn windows_build() -> Option<String> {
+        None
+    }
+
+    pub fn directx_user_settings() -> Option<String> {
+        None
+    }
+
+    pub fn set_directx_user_settings(_settings: &str) -> Result<(), String> {
+        Err("Optimizations for windowed games are a Windows setting".to_string())
     }
 
     pub fn set_flags(_exe_path: &str, _flags: Option<&str>) -> Result<(), String> {
@@ -380,6 +579,44 @@ mod tests {
             assert!(is_league_game_exe(&entry.exe_path), "{entry:?}");
             assert!(has_fso_disabled(&entry.flags), "{entry:?}");
         }
+        // Every supported Windows has a build number; reading the DirectX value must not crash.
+        assert!(registry::windows_build().is_some());
+        let _ = windowed_game_optimizations();
+    }
+
+    #[test]
+    fn all_games_tweak_needs_the_honour_flag() {
+        // The usual "disable FSO" tweak: honour the user's mode, and that mode is disabled.
+        assert!(fso_disabled_for_all_games(Some(2), Some(2), Some(1)));
+        assert!(fso_disabled_for_all_games(None, Some(2), Some(1)));
+        assert!(fso_disabled_for_all_games(Some(2), None, Some(1)));
+        // A lone FSEBehaviorMode = 2 is a common Windows default, not a tweak.
+        assert!(!fso_disabled_for_all_games(Some(2), None, None));
+        assert!(!fso_disabled_for_all_games(Some(2), Some(2), Some(0)));
+        assert!(!fso_disabled_for_all_games(Some(0), Some(0), Some(1)));
+    }
+
+    #[test]
+    fn windowed_game_optimizations_string() {
+        assert!(swap_effect_upgrade_enabled("SwapEffectUpgradeEnable=1;"));
+        assert!(swap_effect_upgrade_enabled(
+            "VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;"
+        ));
+        assert!(!swap_effect_upgrade_enabled("SwapEffectUpgradeEnable=0;"));
+        assert!(!swap_effect_upgrade_enabled(""));
+        assert_eq!(with_swap_effect_upgrade(""), "SwapEffectUpgradeEnable=1;");
+        assert_eq!(
+            with_swap_effect_upgrade("VRROptimizeEnable=0;SwapEffectUpgradeEnable=0;"),
+            "VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;"
+        );
+        assert_eq!(
+            with_swap_effect_upgrade("VRROptimizeEnable=0"),
+            "VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;"
+        );
+        assert!(is_windows_11_build("22631"));
+        assert!(is_windows_11_build("26100"));
+        assert!(!is_windows_11_build("19045"));
+        assert!(!is_windows_11_build("not a build"));
     }
 
     #[test]
