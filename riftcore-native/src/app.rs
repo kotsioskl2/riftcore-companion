@@ -2715,7 +2715,7 @@ impl RiftCoreApp {
                     }
                     ui.label(
                         RichText::new(
-                            "Or play in Borderless: at your monitor's resolution it looks the same as Fullscreen, and the HUD always shows.",
+                            "If the HUD still doesn't show after the fix, Windows is running League's Fullscreen exclusively on this PC. No app's window can appear over exclusive Fullscreen (only overlays injected into the game, which Vanguard blocks), so play in Borderless: at your monitor's resolution it looks the same, and the HUD always shows.",
                         )
                         .size(10.5)
                         .color(SECONDARY),
@@ -2723,7 +2723,7 @@ impl RiftCoreApp {
                 } else {
                     ui.label(
                         RichText::new(
-                            "League is set to Fullscreen; the HUD draws over it while Windows' fullscreen optimizations are on (the default). If it stays hidden on your PC, Borderless looks the same at your monitor's resolution and always works.",
+                            "League is set to Fullscreen; the HUD draws over it while Windows' fullscreen optimizations are on (the default). If it stays hidden, Windows is running League's Fullscreen exclusively on this PC, where no app's window can appear: play in Borderless. At your monitor's resolution it looks the same, and the HUD always shows.",
                         )
                         .size(10.5)
                         .color(SECONDARY),
@@ -2731,6 +2731,27 @@ impl RiftCoreApp {
                 }
                 if action_button(ui, "SWITCH LEAGUE TO BORDERLESS", false, CYAN).clicked() {
                     let _ = self.commands.send(CoreCommand::SetLeagueWindowMode(2));
+                }
+                ui.add_space(4.0);
+            }
+            // Borderless can be as fast as Fullscreen: Windows 11's windowed-game optimizations
+            // give it the same presentation path. Offer it wherever League is installed.
+            let windowed = self.snapshot.windowed_optimizations;
+            if windowed.supported && !windowed.enabled && self.snapshot.league_window_mode.is_some()
+            {
+                ui.label(
+                    RichText::new(
+                        "Windows 11 can run Borderless games as fast as Fullscreen (\"Optimizations for windowed games\"); it's off on this PC.",
+                    )
+                    .size(10.5)
+                    .color(SECONDARY),
+                );
+                if action_button(ui, "TURN ON OPTIMIZATIONS FOR WINDOWED GAMES", false, CYAN)
+                    .clicked()
+                {
+                    let _ = self
+                        .commands
+                        .send(CoreCommand::EnableWindowedGameOptimizations);
                 }
                 ui.add_space(4.0);
             }
@@ -6439,6 +6460,12 @@ impl RiftCoreApp {
         let mut save = false;
         for (key, pos) in actions.updated_positions {
             self.settings.hud_positions.insert(key, pos);
+            save = true;
+        }
+        if let Some(minimap) = actions.minimap_calibration {
+            self.settings.hud_minimap_scale = minimap.scale;
+            self.settings.hud_minimap_nudge_x = minimap.nudge_x;
+            self.settings.hud_minimap_nudge_y = minimap.nudge_y;
             save = true;
         }
         if save {

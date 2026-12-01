@@ -141,6 +141,8 @@ pub struct CoreSnapshot {
     /// Windows settings that hide the HUD over League's Fullscreen (checked while League is
     /// set to Fullscreen).
     pub fullscreen_blockers: riftcore_native::platform::fullscreen::FullscreenBlockers,
+    /// Windows 11's "Optimizations for windowed games" (Borderless as fast as Fullscreen).
+    pub windowed_optimizations: riftcore_native::platform::fullscreen::WindowedGameOptimizations,
     pub last_updated: Option<Instant>,
 }
 
@@ -169,6 +171,8 @@ pub enum CoreCommand {
     SetLeagueWindowMode(u8),
     /// Turns Windows' fullscreen optimizations back on for League (current user's setting).
     EnableFullscreenOptimizations,
+    /// Turns on Windows 11's "Optimizations for windowed games" for the current user.
+    EnableWindowedGameOptimizations,
     SetAutoBorderless(bool),
     Refresh,
 }
@@ -373,6 +377,18 @@ pub fn start_core(ctx: eframe::egui::Context) -> (Receiver<CoreSnapshot>, Sender
                             );
                             snapshot.fullscreen_blockers = fullscreen::detect();
                         }
+                        CoreCommand::EnableWindowedGameOptimizations => {
+                            use riftcore_native::platform::fullscreen;
+                            snapshot.notice =
+                                Some(match fullscreen::enable_windowed_game_optimizations() {
+                                    Ok(()) => "Optimizations for windowed games are on. \
+                                               Borderless games started from now on use them."
+                                        .to_string(),
+                                    Err(error) => format!("Could not change the setting: {error}"),
+                                });
+                            snapshot.windowed_optimizations =
+                                fullscreen::windowed_game_optimizations();
+                        }
                     }
                 }
 
@@ -384,6 +400,11 @@ pub fn start_core(ctx: eframe::egui::Context) -> (Receiver<CoreSnapshot>, Sender
                     snapshot.league_window_mode = find_league_game_cfg(credentials.as_ref())
                         .and_then(|path| std::fs::read_to_string(path).ok())
                         .and_then(|cfg| read_window_mode_in_cfg(&cfg));
+                    snapshot.windowed_optimizations = if snapshot.league_window_mode.is_some() {
+                        riftcore_native::platform::fullscreen::windowed_game_optimizations()
+                    } else {
+                        Default::default()
+                    };
                     snapshot.fullscreen_blockers = if snapshot.league_window_mode == Some(0) {
                         riftcore_native::platform::fullscreen::detect()
                     } else {
