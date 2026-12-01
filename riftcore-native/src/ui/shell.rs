@@ -396,6 +396,13 @@ impl RiftCoreShell {
             self.store.settings.hud_positions.insert(key, pos);
             save = true;
         }
+        if let Some(minimap) = actions.minimap_calibration {
+            let settings = &mut self.store.settings;
+            settings.hud_minimap_scale = minimap.scale;
+            settings.hud_minimap_nudge_x = minimap.nudge_x;
+            settings.hud_minimap_nudge_y = minimap.nudge_y;
+            save = true;
+        }
         if actions.request_close_overlay {
             self.set_overlay(false, false);
         }

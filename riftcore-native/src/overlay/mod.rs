@@ -404,13 +404,15 @@ mod tests {
         assert!(!build.core_items.is_empty());
 
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        // 19:50: the top pit has turned into Baron, which counts down once (an objective that
+        // is up leaves its pit empty).
         let sr_minimap =
-            build_minimap_guide_model(area, &sr, &OverlayPanelSettings::default(), 1260)
+            build_minimap_guide_model(area, &sr, &OverlayPanelSettings::default(), 1190)
                 .expect("SR minimap model");
         let baron_pins = sr_minimap
-            .objective_pins
+            .timer_pins
             .iter()
-            .filter(|p| p.kind == ObjectiveKind::Baron)
+            .filter(|p| p.kind == minimap::MapTimerKind::Objective(ObjectiveKind::Baron))
             .count();
         assert_eq!(baron_pins, 1);
 

@@ -615,27 +615,25 @@ pub fn render_hud_settings(ctx: &mut PageContext<'_>, ui: &mut egui::Ui) {
                 }
             });
             panel(&mut columns[1], &palette, |ui| {
-                panel_title(ui, &palette, "MINIMAP PINS", "Visual reference markers");
+                panel_title(
+                    ui,
+                    &palette,
+                    "MINIMAP",
+                    "Drawn on League's minimap; line it up in Edit overlay layout",
+                );
                 changed |= toggle_row(
                     ui,
                     &palette,
-                    "Objective Countdown Pins",
-                    "Markers on Dragon/Baron pits",
+                    "Minimap Timers",
+                    "Objectives, inhibitors, camp spawns and camp timers on their spot",
                     &mut s.hud_map_objective_pins,
                 );
                 changed |= toggle_row(
                     ui,
                     &palette,
-                    "Jungle Route Step Pins",
-                    "Numbered first-clear steps",
+                    "Jungle Route Plan",
+                    "Numbered opening clear, until the scuttles spawn",
                     &mut s.hud_map_route_pins,
-                );
-                changed |= toggle_row(
-                    ui,
-                    &palette,
-                    "Static Ward Guide Pins",
-                    "Common ward location markers",
-                    &mut s.hud_map_ward_pins,
                 );
             });
         }),
@@ -683,8 +681,8 @@ pub fn render_hud_settings(ctx: &mut PageContext<'_>, ui: &mut egui::Ui) {
                 panel_title(
                     ui,
                     &palette,
-                    "MINIMAP TIMER DOCK",
-                    "Adjust scale, position, and reset saved drag offsets",
+                    "MINIMAP",
+                    "Edit overlay layout: drag the outline onto League's minimap, its corner resizes",
                 );
                 changed |= ui
                     .horizontal(|ui| {

@@ -23,7 +23,10 @@ use crate::overlay::hud_modes::{
     clamp_logical_panel_pos, default_relic_pos, default_toolbar_pos, league_ability_bar_zone,
     league_chat_zone, HudPresentationMode,
 };
-use crate::overlay::minimap::{jungle_route_status, minimap_square, render_minimap_guide_pins};
+use crate::overlay::minimap::{
+    calibrate_minimap, camp_timer_key, jungle_route_status, league_minimap_frame, map_clock,
+    minimap_calibration_rect, minimap_square, render_minimap_overlay,
+};
 use eframe::egui::{
     self, style::WidgetVisuals, text::LayoutJob, Align, Color32, CornerRadius, FontId, Frame, Id,
     Layout, Margin, Pos2, Rect, RichText, ScrollArea, Stroke, TextFormat, Vec2,
@@ -300,8 +303,9 @@ fn cell(ui: &mut egui::Ui, width: f32, text: impl Into<egui::WidgetText>) {
     );
 }
 
-/// Objective timers as aligned rows: the objective, then its countdown (READY in the accent).
-/// `scale` follows the objectives-dock size setting.
+/// Objective timers as aligned rows: the objective, then its countdown as on the minimap
+/// ("5:21"), or "Up" in the accent while it is alive. `scale` follows the objectives-dock size
+/// setting.
 fn objective_rows(ui: &mut egui::Ui, timers: &[ObjectiveTimer], scale: f32) {
     let label_size = (SIZE_BODY * scale).clamp(9.5, 14.0);
     let value_size = (SIZE_ROW_VALUE * scale).clamp(10.0, 15.5);
@@ -317,11 +321,12 @@ fn objective_rows(ui: &mut egui::Ui, timers: &[ObjectiveTimer], scale: f32) {
                     label_size * 5.0,
                     styled(&timer.label, label_size, TEXT_DIM),
                 );
-                ui.label(styled(
-                    timer.formatted_remaining(),
-                    value_size,
-                    if ready { ACCENT } else { TEXT },
-                ));
+                let value = if ready {
+                    "Up".to_string()
+                } else {
+                    map_clock(timer.remaining_secs)
+                };
+                ui.label(styled(value, value_size, if ready { ACCENT } else { TEXT }));
             });
         }
     });
@@ -647,10 +652,31 @@ pub fn render_overlay_ui(
             // drawers) show in every style. League's HUD (ability bar, minimap, chat) scales with
             // the game size; RiftCore's panels keep clear of it and of each other.
             let screen = ctx.content_rect();
-            let minimap = minimap_square(screen, &state.settings);
-            let ability_bar = league_ability_bar_zone(screen);
-            render_minimap_guide_pins(&ctx, screen, live_ref, &state.settings, clock);
             let edit = state.settings.hud_edit_layout;
+            // Edit layout: the minimap outline can be dragged and resized onto League's
+            // minimap; the result is saved as the map scale and offset settings.
+            if edit {
+                if let Some(calibration) = calibrate_minimap(ui, screen, &mut state.settings) {
+                    state.pending_actions.minimap_calibration = Some(calibration);
+                }
+            }
+            let minimap = minimap_square(screen, &state.settings);
+            let minimap_frame = league_minimap_frame(screen, minimap);
+            let ability_bar = league_ability_bar_zone(screen);
+            render_minimap_overlay(
+                &ctx,
+                screen,
+                live_ref,
+                &state.settings,
+                clock,
+                &state.manual_timers,
+            );
+            if edit {
+                interactive_rects_out.push(minimap_calibration_rect(
+                    minimap,
+                    state.settings.hud_minimap_flip,
+                ));
+            }
             let mode = state.settings.hud_mode;
 
             // The main panel at the top centre (the toolbar goes under it) or top right (the
@@ -963,8 +989,9 @@ pub fn render_overlay_ui(
             let mut left_column: Vec<Rect> = Vec::new();
             let mut right_column: Vec<Rect> = Vec::new();
 
-            // Objectives dock: right above League's minimap (which already includes the nudge),
-            // aligned with its outer edge. Summoner's Rift only: other maps have no timers.
+            // Objectives dock: right above League's minimap frame (the square already includes
+            // the nudge), aligned with the map's outer edge. Summoner's Rift only: other maps
+            // have no timers.
             let mut dock_rect = None;
             if mode != HudPresentationMode::Card
                 && live_ref.is_none_or(LiveGameState::is_summoners_rift)
@@ -977,7 +1004,7 @@ pub fn render_overlay_ui(
                     } else {
                         minimap.right() - dock_size.x
                     },
-                    minimap.top() - PANEL_GAP - dock_size.y,
+                    minimap_frame.top() - PANEL_GAP - dock_size.y,
                 );
                 let dock_pos = saved_or(
                     &state.settings.hud_positions,
@@ -2425,22 +2452,21 @@ fn manual_camp_rows(
     timers: &HashMap<String, f64>,
     now: f64,
 ) -> Vec<(&'static str, u64, String, u64)> {
-    const CAMPS: [(&str, u64); 7] = [
+    // The player's own camps, and the scuttle crab of each river (shown at its spot on the map).
+    const CAMPS: [(&str, u64); 8] = [
         ("BLUE BUFF", 300),
         ("GROMP", 135),
         ("WOLVES", 135),
         ("RAPTORS", 135),
         ("RED BUFF", 300),
         ("KRUGS", 135),
-        ("SCUTTLE", 150),
+        ("SCUTTLE TOP", 150),
+        ("SCUTTLE BOT", 150),
     ];
     let mut rows: Vec<_> = CAMPS
         .into_iter()
         .map(|(camp, duration)| {
-            let key = format!(
-                "jungle-camp-{}",
-                camp.to_ascii_lowercase().replace(' ', "-")
-            );
+            let key = camp_timer_key(camp);
             let remaining = timer_left(timers, &key, now);
             (camp, duration, key, remaining)
         })
@@ -2652,12 +2678,24 @@ mod tests {
                         "{display:?} {mode:?} {game} flip={flip} drawer={drawer} big_map={big_map}"
                     );
                     assert_eq!(first, rects, "first frame already final: {tag}");
+                    // In edit layout the first rect is the minimap outline the user lines up
+                    // with League's minimap; the panels follow.
+                    let outline =
+                        minimap_calibration_rect(minimap_square(screen, &state.settings), flip);
+                    let close = |a: Rect| {
+                        (a.min - outline.min).length() < 0.5 && (a.max - outline.max).length() < 0.5
+                    };
+                    assert!(rects.first().is_some_and(|r| close(*r)), "{tag}: {rects:?}");
+                    let rects = &rects[1..];
                     let panels = expected_panels(mode, game) + usize::from(drawer > 0);
                     assert_eq!(rects.len(), panels, "{tag}: {rects:?}");
 
                     let zones = [
                         ("ability bar", league_ability_bar_zone(screen)),
-                        ("minimap", minimap_square(screen, &state.settings)),
+                        (
+                            "minimap",
+                            league_minimap_frame(screen, minimap_square(screen, &state.settings)),
+                        ),
                         ("chat", league_chat_zone(screen, flip)),
                     ];
                     for (i, rect) in rects.iter().enumerate() {
@@ -2696,8 +2734,9 @@ mod tests {
             frame(&ctx, &mut state, size, ppp)
         };
         let aram = rects_for("ARAM");
-        // Scoreboard, ally ults, player panel, benchmark, the health relics and the toolbar.
-        assert_eq!(aram.len(), 6, "{aram:?}");
+        // The minimap outline (edit layout), scoreboard, ally ults, player panel, benchmark,
+        // the health relics and the toolbar.
+        assert_eq!(aram.len(), 7, "{aram:?}");
         // ARAM Mayhem reports gameMode "KIWI"; only its toolbar differs (the cards button).
         let kiwi = rects_for("KIWI");
         assert_eq!(kiwi.len(), aram.len());
@@ -2767,7 +2806,8 @@ mod tests {
                 let ctx = egui::Context::default();
                 frame(&ctx, &mut state, size, ppp);
                 let rects = frame(&ctx, &mut state, size, ppp);
-                assert_eq!(rects.len(), 7, "{saved:?} drawer={drawer}");
+                // Six panels, the drawer and the minimap outline (edit layout).
+                assert_eq!(rects.len(), 8, "{saved:?} drawer={drawer}");
                 for rect in rects {
                     assert!(
                         screen.expand(0.5).contains_rect(rect),
@@ -2793,7 +2833,17 @@ mod tests {
         assert_eq!(at_600[..2], [("KRUGS", 135), ("BLUE BUFF", 240)]);
         // Idle camps follow in map order.
         let idle: Vec<_> = at_600[2..].iter().map(|row| row.0).collect();
-        assert_eq!(idle, ["GROMP", "WOLVES", "RAPTORS", "RED BUFF", "SCUTTLE"]);
+        assert_eq!(
+            idle,
+            [
+                "GROMP",
+                "WOLVES",
+                "RAPTORS",
+                "RED BUFF",
+                "SCUTTLE TOP",
+                "SCUTTLE BOT"
+            ]
+        );
         // Last second reads 00:01; at respawn the camp is idle again (never negative).
         assert_eq!(rows(&timers, 734.0)[0], ("KRUGS", 1));
         assert_eq!(rows(&timers, 735.0)[0], ("BLUE BUFF", 105));

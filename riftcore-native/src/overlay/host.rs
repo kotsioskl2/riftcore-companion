@@ -271,6 +271,9 @@ pub struct OverlayFrameActions {
     pub export_item_set: Option<Value>,
     pub copy_clipboard: Option<String>,
     pub notice: Option<String>,
+    /// Map scale and offset to store after the user lined the minimap outline up with
+    /// League's minimap in edit-layout mode.
+    pub minimap_calibration: Option<crate::overlay::minimap::MinimapCalibration>,
 }
 
 /// How long the HUD keeps the last live snapshot when a poll returns nothing (busy game).
@@ -448,6 +451,8 @@ impl OverlayRenderState {
         self.settings.hud_minimap_flip.hash(&mut h);
         ((self.settings.hud_minimap_scale * 100.0).round() as i32).hash(&mut h);
         ((self.settings.hud_minimap_zoom * 100.0).round() as i32).hash(&mut h);
+        ((self.settings.hud_minimap_nudge_x * 10.0).round() as i32).hash(&mut h);
+        ((self.settings.hud_minimap_nudge_y * 10.0).round() as i32).hash(&mut h);
         self.passthrough_active.hash(&mut h);
         self.force_passthrough.hash(&mut h);
         self.show_mayhem_cards.hash(&mut h);

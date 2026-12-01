@@ -132,6 +132,8 @@ pub struct LiveGameEvent {
     pub assisters: Vec<String>,
     pub dragon_type: Option<String>,
     pub stolen: Option<String>,
+    /// Inhibitor named by an `InhibKilled` or `InhibRespawned` event, e.g. `Barracks_T2_L1`.
+    pub inhibitor: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +175,54 @@ impl ObjectiveTimer {
             )
         }
     }
+}
+
+/// Team that owns a Summoner's Rift structure: Live Client `ORDER` (blue, bottom-left) or
+/// `CHAOS` (red, top-right).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapTeam {
+    Order,
+    Chaos,
+}
+
+/// Lane of a Summoner's Rift structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapLane {
+    Top,
+    Mid,
+    Bot,
+}
+
+/// An inhibitor that is down, with the whole seconds until it respawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InhibitorTimer {
+    pub team: MapTeam,
+    pub lane: MapLane,
+    pub remaining_secs: u64,
+}
+
+/// How long a destroyed inhibitor stays down on Summoner's Rift, in seconds (5:00).
+pub const INHIBITOR_RESPAWN_SECS: u64 = 300;
+
+/// Owner and lane of a Live Client inhibitor name such as `Barracks_T2_L1`: `T1` is ORDER
+/// (blue) and `T2` CHAOS (red); `L1`, `C1` and `R1` are the top, mid and bottom inhibitors.
+pub fn parse_inhibitor(name: &str) -> Option<(MapTeam, MapLane)> {
+    let mut parts = name.trim().split('_');
+    if !parts.next()?.eq_ignore_ascii_case("Barracks") {
+        return None;
+    }
+    let team = match parts.next()?.to_ascii_uppercase().as_str() {
+        "T1" => MapTeam::Order,
+        "T2" => MapTeam::Chaos,
+        _ => return None,
+    };
+    let lane = match parts.next()?.to_ascii_uppercase().as_str() {
+        "L1" => MapLane::Top,
+        "C1" => MapLane::Mid,
+        "R1" => MapLane::Bot,
+        _ => return None,
+    };
+    Some((team, lane))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -414,6 +464,49 @@ impl LiveGameState {
         let mut seen = HashSet::new();
         timers.retain(|entry| seen.insert(entry.kind));
         timers.sort_by_key(|t| (t.remaining_secs, t.kind.pit_order()));
+        timers
+    }
+
+    /// Inhibitors that are down at `game_time_secs`, soonest respawn first. Each one respawns
+    /// [`INHIBITOR_RESPAWN_SECS`] after its latest `InhibKilled` event, or when an
+    /// `InhibRespawned` event says it is back. Summoner's Rift only; whole seconds, like
+    /// [`Self::objective_timers_at`].
+    pub fn inhibitor_timers_at(&self, game_time_secs: f64) -> Vec<InhibitorTimer> {
+        if !self.is_summoners_rift() {
+            return Vec::new();
+        }
+        let now = whole_game_secs(game_time_secs);
+        let named = |name: &'static str| {
+            self.events
+                .iter()
+                .filter(move |ev| ev.event_name == name)
+                .filter_map(|ev| {
+                    let inhib = parse_inhibitor(ev.inhibitor.as_deref()?)?;
+                    Some((inhib, ev.event_time))
+                })
+        };
+        // Latest kill of each inhibitor (at most six).
+        let mut kills: Vec<((MapTeam, MapLane), f64)> = Vec::new();
+        for (inhib, at) in named("InhibKilled") {
+            match kills.iter_mut().find(|(known, _)| *known == inhib) {
+                Some((_, latest)) => *latest = latest.max(at),
+                None => kills.push((inhib, at)),
+            }
+        }
+        // An inhibitor that respawned after its latest kill is up again.
+        kills.retain(|(inhib, killed_at)| {
+            !named("InhibRespawned").any(|(back, at)| back == *inhib && at >= *killed_at)
+        });
+        let mut timers: Vec<InhibitorTimer> = kills
+            .into_iter()
+            .map(|((team, lane), killed_at)| InhibitorTimer {
+                team,
+                lane,
+                remaining_secs: countdown_secs(killed_at + INHIBITOR_RESPAWN_SECS as f64, now),
+            })
+            .filter(|timer| timer.remaining_secs > 0)
+            .collect();
+        timers.sort_by_key(|t| (t.remaining_secs, t.team, t.lane));
         timers
     }
 
@@ -901,6 +994,10 @@ fn parse_event(raw: &Value) -> Option<LiveGameEvent> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         stolen: raw.get("Stolen").and_then(Value::as_str).map(str::to_owned),
+        inhibitor: ["InhibKilled", "InhibRespawned"]
+            .iter()
+            .find_map(|key| raw.get(*key).and_then(Value::as_str))
+            .map(str::to_owned),
     })
 }
 
@@ -1356,6 +1453,83 @@ mod tests {
             let timers = state.objective_timers_at(garbage);
             assert!(timers.iter().all(|t| t.remaining_secs <= 1200), "{garbage}");
         }
+    }
+
+    #[test]
+    fn inhibitor_names_map_to_team_and_lane() {
+        assert_eq!(
+            parse_inhibitor("Barracks_T1_L1"),
+            Some((MapTeam::Order, MapLane::Top))
+        );
+        assert_eq!(
+            parse_inhibitor("Barracks_T2_C1"),
+            Some((MapTeam::Chaos, MapLane::Mid))
+        );
+        assert_eq!(
+            parse_inhibitor(" barracks_t2_r1 "),
+            Some((MapTeam::Chaos, MapLane::Bot))
+        );
+        for bad in [
+            "",
+            "Barracks",
+            "Barracks_T3_L1",
+            "Barracks_T1_X1",
+            "Turret_T1_L_03_A",
+        ] {
+            assert_eq!(parse_inhibitor(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn inhibitors_respawn_five_minutes_after_the_latest_kill() {
+        let kill = |t: f64, name: &str| json!({ "EventName": "InhibKilled", "EventTime": t, "KillerName": "P1", "InhibKilled": name });
+        let events = json!([
+            kill(1500.0, "Barracks_T2_L1"),
+            kill(1620.5, "Barracks_T2_C1"),
+            // Killed again after respawning: the later kill counts.
+            kill(1200.0, "Barracks_T1_R1"),
+            { "EventName": "InhibRespawned", "EventTime": 1500.0, "InhibRespawned": "Barracks_T1_R1" },
+            kill(1640.0, "Barracks_T1_R1"),
+            // Unknown names are ignored.
+            kill(1650.0, "Barracks_T9_Q1")
+        ]);
+        let state = sr_state(1650.0, events.clone());
+        let timers = state.inhibitor_timers_at(1650.0);
+        assert_eq!(
+            timers,
+            vec![
+                InhibitorTimer {
+                    team: MapTeam::Chaos,
+                    lane: MapLane::Top,
+                    remaining_secs: 150
+                },
+                InhibitorTimer {
+                    team: MapTeam::Chaos,
+                    lane: MapLane::Mid,
+                    // 1920.5 respawn: whole seconds, rounded up like the objective timers.
+                    remaining_secs: 271
+                },
+                InhibitorTimer {
+                    team: MapTeam::Order,
+                    lane: MapLane::Bot,
+                    remaining_secs: 290
+                },
+            ]
+        );
+        // Gone once respawned (never negative), and when the game says it is back early.
+        let at = |now: f64| state.inhibitor_timers_at(now);
+        assert_eq!(at(1799.0)[0].remaining_secs, 1);
+        assert!(at(1800.0).iter().all(|t| t.lane != MapLane::Top));
+        assert!(at(2100.0).is_empty());
+        let mut early = events.as_array().cloned().unwrap_or_default();
+        early.push(json!({ "EventName": "InhibRespawned", "EventTime": 1660.0, "InhibRespawned": "Barracks_T2_L1" }));
+        let early = sr_state(1670.0, json!(early)).inhibitor_timers_at(1670.0);
+        assert_eq!(early.len(), 2);
+        // Summoner's Rift only.
+        let mut aram = state.clone();
+        aram.game_mode = "ARAM".into();
+        aram.map_number = 12;
+        assert!(aram.inhibitor_timers_at(1650.0).is_empty());
     }
 
     #[test]
